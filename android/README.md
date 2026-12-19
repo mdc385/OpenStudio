@@ -1,4 +1,4 @@
-# OpenStudio Mobile for Android — v1.0.0 (100% Rust + tiny JNI bridge)
+# OpenStudio Mobile for Android — v1.0.1 (100% Rust + tiny JNI bridge)
 
 Android client for the **OpenStudio PC** desktop app. Images are generated on the PC's local models
 over Wi‑Fi (LAN only); the phone is the remote front-end and keeps a local library of everything you
@@ -9,7 +9,7 @@ create. Created by **mdc385 (Xoventic)**.
   `src/abridge_android.rs` + `android/java/com/openstudio/mobile/Bridge.java`, `KeepAliveService.java`
 - `build_apk.py` — compiles Bridge.java with javac + d8 (`classes.dex`), links resources with aapt2,
   packages both ABIs (arm64-v8a + x86_64), aligns and signs with apksigner
-  → `..\dist\android\OpenStudio-1.0.0.apk` (versionCode 7)
+  → `..\dist\android\OpenStudio-1.0.1.apk` (versionCode 8)
 - `debug.keystore` — local debug signing key (created automatically by `build_apk.py` if missing)
 
 ## Features
@@ -66,7 +66,7 @@ create. Created by **mdc385 (Xoventic)**.
 
 ## Install
 1. Keep **OpenStudio on the PC** open (LAN server on port `8765`, discovery UDP `45678`).
-2. Install `OpenStudio-1.0.0.apk` (`adb install -r …`).
+2. Install `OpenStudio-1.0.1.apk` (`adb install -r …`).
 3. Phone and PC on the same Wi‑Fi. Open the app — it finds the PC and connects automatically.
 4. Models shown on the phone are exactly the models installed on the PC (PC → **Runtimes & Models**).
 

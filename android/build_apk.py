@@ -10,8 +10,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PROJ = os.path.join(HERE, "OpenStudioMobile")
 AND = os.path.join(PROJ, "android")
 OUT = os.path.abspath(os.path.join(HERE, "..", "dist", "android"))
-VERSION = "1.0.0"
-VERSION_CODE = "7"
+VERSION = "1.0.1"
+VERSION_CODE = "8"
 NAME = f"OpenStudio-{VERSION}.apk"
 KS = os.path.join(HERE, "debug.keystore")
 

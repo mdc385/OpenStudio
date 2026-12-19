@@ -33,15 +33,15 @@ Grab the latest builds from **[GitHub Releases](https://github.com/mdc385/OpenSt
 
 | Platform | File | Notes |
 |---|---|---|
-| Windows 10/11 x64 | `OpenStudio-Setup-1.0.0.exe` | Installer (≈25 MB). No admin rights needed — installs to `%LOCALAPPDATA%\Programs\OpenStudio`. |
-| Android 8+ | `OpenStudio-1.0.0.apk` | Signed APK (arm64-v8a phones + x86_64 emulator). |
+| Windows 10/11 x64 | `OpenStudio-Setup-1.0.1.exe` | Installer (≈25 MB). No admin rights needed — installs to `%LOCALAPPDATA%\Programs\OpenStudio`. |
+| Android 8+ | `OpenStudio-1.0.1.apk` | Signed APK (arm64-v8a phones + x86_64 emulator). |
 
 > **Models and runtimes are not bundled.** After installing the Windows app, press the **download icon** next to the VRAM meter in the title bar → **Runtimes & Models** → *Install* the runtime (~2 GB download) and *Download* the models you want (Z-Image-Turbo 9.8 GB, Illustrious XL 6.9 GB, Sana-Sprint 7.8 GB). Downloads are resumable and can be removed individually at any time. A CUDA/NVIDIA GPU with ~8 GB VRAM is recommended.
 
 ## 🚀 Quick start
 
-1. **PC** — run `OpenStudio-Setup-1.0.0.exe`, accept the terms, pick Desktop shortcut / Launch, then in the app's **Runtimes & Models** screen install the runtime and download a model. The app automatically starts ComfyUI (and the SANA worker when needed) and opens the LAN server on `:8765`.
-2. **Phone** — install `OpenStudio-1.0.0.apk`. Open it: it finds the PC on the same Wi‑Fi automatically (or set the IP in *Settings → PC Connection*). The model chip in the composer lists only the models installed on your PC.
+1. **PC** — run `OpenStudio-Setup-1.0.1.exe`, accept the terms, pick Desktop shortcut / Launch, then in the app's **Runtimes & Models** screen install the runtime and download a model. The app automatically starts ComfyUI (and the SANA worker when needed) and opens the LAN server on `:8765`.
+2. **Phone** — install `OpenStudio-1.0.1.apk`. Open it: it finds the PC on the same Wi‑Fi automatically (or set the IP in *Settings → PC Connection*). The model chip in the composer lists only the models installed on your PC.
 3. Type a prompt and hit send — the image is generated on the PC, shown on the phone, and saved to the phone's own Library and to `Pictures\Library` on the PC.
 4. New versions appear in-app (Windows: **Runtimes & Models → Update**; Android: **Settings → Update**). You can also star/watch this repo on GitHub.
 

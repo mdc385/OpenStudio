@@ -199,19 +199,22 @@ public final class Bridge {
             public void run() {
                 try {
                     if (edit == null || act == null) return;
+                    boolean wasWanted = keyboardWanted;
                     keyboardWanted = true;
                     edit.setFocusable(true);
                     edit.setFocusableInTouchMode(true);
                     edit.setVisibility(View.VISIBLE);
-                    edit.requestFocus();
+                    if (!edit.hasFocus()) edit.requestFocus();
                     InputMethodManager imm = (InputMethodManager) act.getSystemService(Context.INPUT_METHOD_SERVICE);
                     if (imm != null) {
-                        imm.restartInput(edit);
+                        // restartInput resets + re-lays out the whole IME, so only do it when the
+                        // keyboard was not already open (tapping the composer again stays instant)
+                        if (!wasWanted) imm.restartInput(edit);
                         imm.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT);
                     }
                     // the IME slides in over ~250 ms: wake the renderer during the slide so the
                     // composer glides up with it instead of jumping when the timer next fires
-                    long[] ds = new long[]{0, 16, 48, 90, 140, 200, 270, 350, 440, 540, 660};
+                    long[] ds = new long[]{0, 16, 60, 140, 260, 420, 600};
                     for (final long d : ds) {
                         H.postDelayed(new Runnable() { public void run() { wake(); } }, d);
                     }
@@ -225,14 +228,17 @@ public final class Bridge {
             public void run() {
                 try {
                     if (edit == null || act == null) return;
+                    boolean was = keyboardWanted;
                     keyboardWanted = false;
                     imeShownSeen = false;
-                    InputMethodManager imm = (InputMethodManager) act.getSystemService(Context.INPUT_METHOD_SERVICE);
-                    if (imm != null) imm.hideSoftInputFromWindow(edit.getWindowToken(), 0);
-                    edit.clearFocus();
-                    edit.setFocusable(false);
-                    edit.setFocusableInTouchMode(false);
-                    applyImmersive();
+                    if (was) {
+                        InputMethodManager imm = (InputMethodManager) act.getSystemService(Context.INPUT_METHOD_SERVICE);
+                        if (imm != null) imm.hideSoftInputFromWindow(edit.getWindowToken(), 0);
+                        edit.clearFocus();
+                        edit.setFocusable(false);
+                        edit.setFocusableInTouchMode(false);
+                        applyImmersive();
+                    }
                     wake();
                 } catch (Throwable t) {}
             }

@@ -49,7 +49,7 @@ include!("prompt_algo.rs");
 const PASSCODE: &str = "385i22722939";
 const DEFAULT_PORT: u16 = 8765;
 const DISCOVERY_PORT: u16 = 45678;
-const APP_VERSION: &str = "1.0.0";
+const APP_VERSION: &str = "1.0.1";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 const DEVELOPER: &str = "Xoventic";
 
@@ -287,15 +287,24 @@ fn trunc_vis(ui: &egui::Ui, raw: &str, font: &FontId, col: Color32, max_w: f32) 
         return full;
     }
     let chars: Vec<char> = raw.chars().collect();
-    for n in (1..chars.len()).rev() {
-        let cut: String = chars[..n].iter().collect();
+    let (mut lo, mut hi) = (1usize, chars.len().saturating_sub(1));
+    let mut best = "\u{2026}".to_string();
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let cut: String = chars[..mid].iter().collect();
         let cand = format!("{}\u{2026}", cut.trim_end());
         let v = T(&cand);
         if ui.fonts_mut(|f| f.layout_no_wrap(v.clone(), font.clone(), col).size().x) <= max_w {
-            return v;
+            best = v;
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
         }
     }
-    "\u{2026}".to_string()
+    best
 }
 
 fn anim_bool(ctx: &egui::Context, id: impl std::hash::Hash + Copy + std::fmt::Debug, on: bool, t: f32) -> f32 {
@@ -749,6 +758,7 @@ enum Ev {
     LibSaved { path: PathBuf, item: LibItem },
     Library(Vec<LibItem>),
     Update(Result<Option<UpdInfo>, String>),
+    Suggestions(Vec<String>),
 }
 
 #[derive(Clone)]
@@ -869,6 +879,23 @@ fn net_sleep(total_ms: u64) {
 }
 
 fn net_manager(tx: Sender<Ev>, ctx: egui::Context) {
+    // supervisor: a panic in the network loop restarts it instead of leaving the app offline forever
+    loop {
+        let t = tx.clone();
+        let c = ctx.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || net_manager_inner(t, c)));
+        if res.is_err() {
+            alog("net_manager panicked — restarting");
+            panic_sleep();
+            continue;
+        }
+        break;
+    }
+}
+fn panic_sleep() {
+    thread::sleep(Duration::from_millis(800));
+}
+fn net_manager_inner(tx: Sender<Ev>, ctx: egui::Context) {
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(900)).build();
     let (mut ip, mut port): (Option<String>, u16) = match load_saved() {
         Some((h, p)) => (Some(h), p),
@@ -989,6 +1016,10 @@ fn net_manager(tx: Sender<Ev>, ctx: egui::Context) {
 
 fn spawn_generate(tx: Sender<Ev>, ctx: egui::Context, chat: usize, item: usize, ip: String, port: u16, prompt: String, model_key: String, size_label: String) {
     thread::spawn(move || {
+        let tx2 = tx.clone();
+        let ctx2 = ctx.clone();
+        // a panic anywhere in the job thread must never leave the UI stuck on "Creating image…"
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let base = format!("http://{ip}:{port}");
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(25)).build();
         let _ = tx.send(Ev::Traffic { tx: prompt.len() as u64 + 220, rx: 0 });
@@ -1153,6 +1184,12 @@ fn spawn_generate(tx: Sender<Ev>, ctx: egui::Context, chat: usize, item: usize, 
             let _ = tx.send(Ev::JobProgress { chat, item, stage, prog, eta, step });
             ctx.request_repaint();
         }
+        }));
+        if outcome.is_err() {
+            alog("spawn_generate panicked — reporting JobFailed");
+            let _ = tx2.send(Ev::JobFailed { chat, item, err: msg("Unexpected error while generating — please try again.", "خطأ غير متوقع أثناء التوليد — حاول مرة أخرى."), busy: false });
+            ctx2.request_repaint();
+        }
     });
 }
 
@@ -1299,6 +1336,10 @@ pub struct MobileApp {
 impl MobileApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = cc.egui_ctx.clone();
+        // log Rust panics to logcat instead of dying silently (release builds unwind, they do not abort)
+        std::panic::set_hook(Box::new(|info| {
+            alog(&format!("RUST PANIC: {info}"));
+        }));
         let settings = load_settings_file();
         LIGHT.store(settings.light, Ordering::Relaxed);
         ARABIC.store(settings.arabic, Ordering::Relaxed);
@@ -1320,7 +1361,7 @@ impl MobileApp {
                 spawn_update_check(tx, ctx2);
             });
         }
-        let logo_tex = image::load_from_memory(include_bytes!("../assets/app_icon_512.png"))
+        let logo_tex = image::load_from_memory(include_bytes!("../assets/logo_160.png"))
             .ok()
             .map(|img| {
                 let rgba = img.to_rgba8();
@@ -1347,8 +1388,18 @@ impl MobileApp {
             let _ = scan_tx.send(Ev::Library(items));
             scan_ctx.request_repaint();
         });
-        sync_prompt_history_m();
-        let suggestions = compute_suggestions_m();
+        // history sync + smart suggestions read the prompt history and every library sidecar: keep
+        // them off the UI thread so the first frame paints immediately
+        {
+            let tx = tx.clone();
+            let ctx2 = ctx.clone();
+            thread::spawn(move || {
+                sync_prompt_history_m();
+                let v = compute_suggestions_m();
+                let _ = tx.send(Ev::Suggestions(v));
+                ctx2.request_repaint();
+            });
+        }
         Self {
             locked: false,
             code: String::new(),
@@ -1382,7 +1433,7 @@ impl MobileApp {
             pin_open: false,
             pin_code: String::new(),
             pin_err: false,
-            suggestions,
+            suggestions: Vec::new(),
             toasts: Vec::new(),
             input: String::new(),
             focus_composer: false,
@@ -1446,6 +1497,18 @@ impl MobileApp {
                 }
             }
         }
+    }
+
+    /// Recompute the smart prompt suggestions on a worker thread (reads the prompt history and the
+    /// library sidecars, so it must never block typing / sending / switching chats).
+    fn refresh_suggestions_async(&self) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        thread::spawn(move || {
+            let v = compute_suggestions_m();
+            let _ = tx.send(Ev::Suggestions(v));
+            ctx.request_repaint();
+        });
     }
 
     /// Re-scan the on-device library on a worker thread (never on the UI thread).
@@ -1517,7 +1580,7 @@ impl MobileApp {
         if !self.kb_open && !self.kb_target_ip {
             self.kb_layout = if arabic { 1 } else { 0 };
         }
-        self.suggestions = compute_suggestions_m();
+        self.refresh_suggestions_async();
         self.save_settings();
         self.toast(if arabic { "تم تفعيل العربية".to_string() } else { "Language: English".to_string() });
     }
@@ -1550,6 +1613,7 @@ impl MobileApp {
         if self.kb_open || self.kb_target_ip {
             self.kb_open = false;
             self.kb_target_ip = false;
+            self.ime_dp = 0.0;
             abridge::hide_keyboard();
         }
     }
@@ -1559,24 +1623,32 @@ impl MobileApp {
         let _ = ctx;
         #[cfg(target_os = "android")]
         {
-            if self.last_immersive.elapsed().as_millis() > 650 {
-                self.last_immersive = Instant::now();
-                abridge::ensure_immersive();
-            }
-            self.ime_dp = abridge::ime_height_dp();
             if self.locked && self.kb_open {
                 self.close_ime();
             }
             if self.sheet != SheetKind::Settings && self.kb_target_ip {
                 self.close_ime();
             }
+            if !(self.kb_open || self.kb_target_ip) {
+                // keyboard closed: no JNI round-trips at all on the 60 fps frames of a running job
+                self.ime_dp = 0.0;
+                return;
+            }
+            if self.last_immersive.elapsed().as_millis() > 650 {
+                self.last_immersive = Instant::now();
+                abridge::ensure_immersive();
+            }
+            self.ime_dp = abridge::ime_height_dp();
             let focused = self.kb_open && !self.locked;
             let target_ip = self.kb_target_ip;
             let jt = abridge::get_text();
             if jt != self.ime_last_java {
                 let mut accept = true;
                 if let Some((pt, at)) = &self.ime_pending {
-                    if jt != *pt && at.elapsed().as_millis() < 450 {
+                    // setText from Rust is posted to the UI thread; until it lands the native field may
+                    // still hold the previous value. Give it a short grace period only — anything typed
+                    // after that is accepted immediately (keeps fast typing right after send / chip taps).
+                    if jt != *pt && at.elapsed().as_millis() < 140 {
                         accept = false;
                     }
                 }
@@ -1647,7 +1719,7 @@ impl MobileApp {
         self.library_open = false;
         self.lib_viewer = None;
         self.lib_delete_confirm = None;
-        self.suggestions = compute_suggestions_m();
+        self.refresh_suggestions_async();
         self.chats.push(Chat { title: "New chat".into(), items: Vec::new() });
         self.active = self.chats.len() - 1;
         self.sidebar_open = false;
@@ -1847,6 +1919,9 @@ impl MobileApp {
                         }
                     }
                 }
+                Ev::Suggestions(v) => {
+                    self.suggestions = v;
+                }
                 Ev::JobFailed { chat, item, err, busy } => {
                     self.pending = None;
                     if let Some(it) = self.chats.get_mut(chat).and_then(|c| c.items.get_mut(item)) {
@@ -1879,7 +1954,7 @@ impl MobileApp {
         }
         self.input.clear();
         push_prompt_history_m(&prompt);
-        self.suggestions = compute_suggestions_m();
+        self.refresh_suggestions_async();
         let chat = self.active;
         let model = self.model;
         let size_idx = self.size_idx;
@@ -1965,16 +2040,42 @@ fn wrap_logical(ui: &egui::Ui, text: &str, font: FontId, max_w: f32) -> Vec<Stri
     }
     out
 }
+/// Width of one word in the visual form, remembered across keystrokes (the prompt prefix repeats on
+/// every character typed, so only the newly typed word is ever measured).
+fn word_w_cached(ui: &egui::Ui, font: &FontId, word: &str) -> f32 {
+    #[derive(Hash, PartialEq, Eq)]
+    struct K {
+        s: String,
+        f: u32,
+        ar: bool,
+    }
+    static CACHE: OnceLock<Mutex<HashMap<K, f32>>> = OnceLock::new();
+    let key = K { s: word.to_string(), f: (font.size * 10.0).round() as u32, ar: is_ar() };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(512)));
+    if let Ok(map) = cache.lock() {
+        if let Some(&w) = map.get(&key) {
+            return w;
+        }
+    }
+    let w = ui.fonts_mut(|f| f.layout_no_wrap(T(word), font.clone(), Color32::WHITE).size().x);
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= 8192 {
+            map.clear();
+        }
+        map.insert(key, w);
+    }
+    w
+}
 fn wrap_logical_compute(ui: &egui::Ui, text: &str, font: FontId, max_w: f32) -> Vec<String> {
+    // Fast greedy wrap: per-word widths come from a persistent cache and the running line width is
+    // accumulated additively — the old version laid out "all words so far + next word" for every word
+    // (O(n^2) galley shaping per keystroke). Lines that come close to the limit are verified once with
+    // an exact layout, so kerning / bidi can never overflow a line.
     let max_w = max_w.max(40.0);
     let mut out: Vec<String> = Vec::new();
-    let measure = |s: &str| -> f32 {
-        let v = T(s);
-        // need a ui to layout; closure cannot capture mutable ui, do it inline below
-        let _ = v;
-        0.0
-    };
-    let _ = measure;
+    let w_space = word_w_cached(ui, &font, " ");
+    let w_en = word_w_cached(ui, &font, "\u{2002}");
+    let ar = is_ar();
     for para in text.split('\n') {
         let words: Vec<&str> = para.split(' ').filter(|w| !w.is_empty()).collect();
         if words.is_empty() {
@@ -1982,33 +2083,60 @@ fn wrap_logical_compute(ui: &egui::Ui, text: &str, font: FontId, max_w: f32) -> 
             continue;
         }
         let mut cur = String::new();
-        for word in words {
-            let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
-            let w = ui.fonts_mut(|f| f.layout_no_wrap(T(&cand), font.clone(), Color32::WHITE).size().x);
-            if w <= max_w {
-                cur = cand;
-            } else {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-                // very long single word: break by characters
-                let ww = ui.fonts_mut(|f| f.layout_no_wrap(T(word), font.clone(), Color32::WHITE).size().x);
-                if ww > max_w {
+        let mut cur_w = 0.0_f32;
+        let mut last_ar = false;
+        let mut queue: std::collections::VecDeque<&str> = words.into_iter().collect();
+        while let Some(word) = queue.pop_front() {
+            let ww = word_w_cached(ui, &font, word);
+            if cur.is_empty() {
+                if ww <= max_w {
+                    cur.push_str(word);
+                    cur_w = ww;
+                    last_ar = word.chars().last().map(is_ar_letter).unwrap_or(false);
+                } else {
+                    // single word wider than a whole line: break it by characters
                     let mut chunk = String::new();
+                    let mut chunk_w = 0.0_f32;
                     for ch in word.chars() {
-                        let cand2 = format!("{chunk}{ch}");
-                        let cw = ui.fonts_mut(|f| f.layout_no_wrap(T(&cand2), font.clone(), Color32::WHITE).size().x);
-                        if cw > max_w && !chunk.is_empty() {
+                        let mut buf = [0u8; 4];
+                        let cs: &str = ch.encode_utf8(&mut buf);
+                        let cw = word_w_cached(ui, &font, cs);
+                        if chunk_w + cw > max_w && !chunk.is_empty() {
                             out.push(std::mem::take(&mut chunk));
+                            chunk_w = 0.0;
                         }
                         chunk.push(ch);
+                        chunk_w += cw;
                     }
                     if !chunk.is_empty() {
                         cur = chunk;
+                        cur_w = chunk_w;
+                        last_ar = false;
                     }
-                } else {
-                    cur = word.to_string();
                 }
+                continue;
+            }
+            let first_ar = word.chars().next().map(is_ar_letter).unwrap_or(false);
+            let sep = if ar && last_ar && first_ar { w_en } else { w_space };
+            let cand_w = cur_w + sep + ww;
+            let mut fits = cand_w <= max_w;
+            let mut exact: Option<f32> = None;
+            if fits && cand_w > max_w * 0.86 {
+                let cand = format!("{cur} {word}");
+                let w = ui.fonts_mut(|f| f.layout_no_wrap(T(&cand), font.clone(), Color32::WHITE).size().x);
+                exact = Some(w);
+                fits = w <= max_w;
+            }
+            if fits {
+                cur.push(' ');
+                cur.push_str(word);
+                cur_w = exact.unwrap_or(cand_w);
+                last_ar = word.chars().last().map(is_ar_letter).unwrap_or(false);
+            } else {
+                out.push(std::mem::take(&mut cur));
+                cur_w = 0.0;
+                last_ar = false;
+                queue.push_front(word);
             }
         }
         if !cur.is_empty() {
@@ -2021,23 +2149,104 @@ fn wrap_logical_compute(ui: &egui::Ui, text: &str, font: FontId, max_w: f32) -> 
     out
 }
 
+/// Truncate a chip / label to fit `max_w` with an ellipsis; cached per (text, width, font, language)
+/// so the home screen suggestions cost nothing on the frames while typing.
+fn fit_chip_label(ui: &egui::Ui, raw: &str, font: &FontId, col: Color32, max_w: f32) -> (String, f32) {
+    #[derive(Hash, PartialEq, Eq)]
+    struct K {
+        raw: String,
+        w: u32,
+        f: u32,
+        ar: bool,
+    }
+    static CACHE: OnceLock<Mutex<HashMap<K, (String, f32)>>> = OnceLock::new();
+    let key = K { raw: raw.to_string(), w: (max_w.max(60.0) * 2.0).round() as u32, f: (font.size * 10.0).round() as u32, ar: is_ar() };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(32)));
+    if let Ok(map) = cache.lock() {
+        if let Some(hit) = map.get(&key) {
+            return hit.clone();
+        }
+    }
+    let mut shown = T(raw);
+    let mut tw = ui.fonts_mut(|f| f.layout_no_wrap(shown.clone(), font.clone(), col).size().x);
+    if tw > max_w {
+        let chars: Vec<char> = raw.chars().collect();
+        let (mut lo, mut hi) = (5usize, chars.len().saturating_sub(1));
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let cut: String = chars[..mid].iter().collect();
+            let cand = format!("{}\u{2026}", cut.trim_end());
+            let v = T(&cand);
+            let w = ui.fonts_mut(|f| f.layout_no_wrap(v.clone(), font.clone(), col).size().x);
+            if w <= max_w {
+                shown = v;
+                tw = w;
+                lo = mid + 1;
+            } else {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+    }
+    let res = (shown, tw);
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= 128 {
+            map.clear();
+        }
+        map.insert(key, res.clone());
+    }
+    res
+}
+
+/// Wrapped + measured + visualised lines of a user bubble, cached (bubbles are immutable and were
+/// re-measured on every frame).
+fn layout_user_bubble(ui: &egui::Ui, text: &str, font: &FontId, col: Color32, max_w: f32, rtl: bool) -> (Vec<(String, f32)>, f32) {
+    #[derive(Hash, PartialEq, Eq)]
+    struct K {
+        text: String,
+        w: u32,
+        f: u32,
+        ar: bool,
+        rtl: bool,
+    }
+    static CACHE: OnceLock<Mutex<HashMap<K, (Vec<(String, f32)>, f32)>>> = OnceLock::new();
+    let key = K { text: text.to_string(), w: (max_w.max(40.0) * 2.0).round() as u32, f: (font.size * 10.0).round() as u32, ar: is_ar(), rtl };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(64)));
+    if let Ok(map) = cache.lock() {
+        if let Some(hit) = map.get(&key) {
+            return hit.clone();
+        }
+    }
+    let lines = wrap_logical(ui, text, font.clone(), max_w);
+    let mut laid: Vec<(String, f32)> = Vec::with_capacity(lines.len());
+    let mut tw = 0.0_f32;
+    for ln in &lines {
+        let v = T(ln);
+        let w = ui.fonts_mut(|f| f.layout_no_wrap(v.clone(), font.clone(), col).size().x);
+        tw = tw.max(w);
+        laid.push((v, w));
+    }
+    let res = (laid, tw);
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= 384 {
+            map.clear();
+        }
+        map.insert(key, res.clone());
+    }
+    res
+}
+
 /// User message bubble painted manually: wraps properly (never leaves the screen),
 /// aligned to the reading-end side (right in LTR, left in RTL mirror).
 fn draw_user_bubble(ui: &mut egui::Ui, text: &str, col_w: f32, rtl: bool, c: Pal) {
     let font = reg(15.5);
     let max_text_w = (col_w * 0.74).max(120.0);
-    let lines = wrap_logical(ui, text, font.clone(), max_text_w);
-    let mut laid: Vec<(String, f32)> = Vec::new();
-    let mut tw = 0.0_f32;
-    for ln in &lines {
-        let v = T(ln);
-        let w = ui.fonts_mut(|f| f.layout_no_wrap(v.clone(), font.clone(), c.text).size().x);
-        tw = tw.max(w);
-        laid.push((v, w));
-    }
+    let (laid, tw) = layout_user_bubble(ui, text, &font, c.text, max_text_w, rtl);
     let bw = (tw + 30.0).min(col_w * 0.84).max(56.0);
     let line_h = 21.5_f32;
-    let bh = lines.len() as f32 * line_h + 19.0;
+    let bh = laid.len() as f32 * line_h + 19.0;
     let (area, _) = ui.allocate_exact_size(Vec2::new(col_w, bh + 10.0), Sense::hover());
     let p = ui.painter();
     let bx = if rtl { area.left() } else { area.right() - bw };
@@ -2820,22 +3029,7 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
             let font = reg(if kb { 12.5 } else { 13.5 });
             let chip_pad = if kb { 30.0 } else { 36.0 };
             let max_tw = (col_w - chip_pad).max(60.0);
-            let mut shown_txt = T(ch);
-            if ui.fonts_mut(|f| f.layout_no_wrap(shown_txt.clone(), font.clone(), c.text).size().x) > max_tw {
-                let chars: Vec<char> = ch.chars().collect();
-                let mut n = chars.len();
-                while n > 5 {
-                    let cut: String = chars[..n - 1].iter().collect();
-                    let cand = format!("{}…", cut);
-                    let cw = ui.fonts_mut(|f| f.layout_no_wrap(T(&cand), font.clone(), c.text).size().x);
-                    if cw <= max_tw {
-                        shown_txt = T(&cand);
-                        break;
-                    }
-                    n -= 1;
-                }
-            }
-            let tw = ui.fonts_mut(|f| f.layout_no_wrap(shown_txt.clone(), font.clone(), c.text).size().x);
+            let (shown_txt, tw) = fit_chip_label(ui, ch, &font, c.text, max_tw);
             let chip_w = (tw + chip_pad).min(col_w);
             let rect = Rect::from_center_size(Pos2::new(screen.center().x, chip_y0 + i as f32 * chip_step), Vec2::new(chip_w, chip_h));
             let resp = tap(ui, rect, ("sugg", i));
@@ -2865,10 +3059,13 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
                     let items_len = app.chats.get(chat_idx).map(|c| c.items.len()).unwrap_or(0);
                     for i in 0..items_len {
                         let appear = anim_bool(ui.ctx(), ("ap", chat_idx, i), true, 0.26);
+                        let fade = appear < 0.999;
                         let alpha = 0.05 + 0.95 * ease_out(appear);
-                        let slide = (1.0 - ease_out(appear)) * 16.0;
+                        let slide = if fade { (1.0 - ease_out(appear)) * 16.0 } else { 0.0 };
                         ui.scope(|ui| {
-                            ui.multiply_opacity(alpha);
+                            if fade {
+                                ui.multiply_opacity(alpha);
+                            }
                             ui.horizontal(|ui| {
                                 ui.add_space(margin_x);
                                 ui.vertical(|ui| {
@@ -4286,10 +4483,11 @@ fn lib_loader(rx: Arc<Mutex<Receiver<LibReq>>>, tx: Sender<LibRes>, ctx: egui::C
         // several thumbnails decode in parallel on their own cores
         let req = match rx.lock() {
             Ok(g) => g.recv(),
-            Err(_) => break,
+            Err(e) => e.into_inner().recv(),
         };
         let Ok(req) = req else { break };
-        let img = decode_lib_image(&req.path, req.full);
+        // a corrupt image or an unexpected panic must never take the decode worker down
+        let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_lib_image(&req.path, req.full))).unwrap_or(None);
         let _ = tx.send(LibRes { path: req.path, full: req.full, img });
         // wake the UI so the thumbnail appears on the very next frame
         ctx.request_repaint();
@@ -4773,7 +4971,7 @@ impl eframe::App for MobileApp {
             }
         } else if self.kb_open && !self.locked {
             // caret blink
-            ctx.request_repaint_after(Duration::from_millis(330));
+            ctx.request_repaint_after(Duration::from_millis(260));
         }
         let pulse_pill = !self.locked && (!self.conn.online || !self.conn.comfy_up || (self.conn.busy && !pending));
         let locked_card = !self.nsfw_unlocked
