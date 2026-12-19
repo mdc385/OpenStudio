@@ -1,10 +1,10 @@
-# OpenStudio for Windows — v1.2.0
+# OpenStudio for Windows — v1.3.0
 
 100% Rust desktop image studio (egui / eframe 0.38, wgpu) that runs local AI models on your own
 PC and serves the OpenStudio Android client over Wi‑Fi. Created by **mdc385 (Xoventic)**.
 
 - `studio/` — the app crate (`src/main.rs`, `src/prompt_algo.rs`, embedded fonts / icons / model icons / 7zr)
-- `installer/` — installer & uninstaller crate (`OpenStudio-Setup-1.2.0.exe`)
+- `installer/` — installer & uninstaller crate (`OpenStudio-Setup-1.3.0.exe`)
 - `sana_sprint_server.py` — local diffusers worker for Sana-Sprint (`127.0.0.1:8189`)
 
 ## How it works
@@ -37,6 +37,23 @@ OpenStudio\
 Click the **download icon** left of the VRAM meter in the title bar (amber dot = setup incomplete,
 green dot = update available) or let the app open the popup automatically on first launch:
 
+- **THIS PC strip** — at the top of the popup the app shows the hardware the models will run on:
+  GPU name + VRAM + driver with a **CUDA ready** / **GPU not supported** chip (no NVIDIA GPU ⇒ the
+  runtime warns that CUDA is unavailable), plus CPU model (cores/threads), RAM (total/free) and free
+  space on the drive that holds the app folder.
+- **Per-model fit check** — every model row carries a compatibility chip and a per-component check
+  line against your real hardware:
+  | Model | VRAM min / recommended | RAM | Notes |
+  |---|---|---|---|
+  | Z-Image-Turbo 6B | 8 GB / 12 GB | 16 GB | `Low VRAM · slower` on 8 GB cards (offloads text encoder) |
+  | Illustrious XL v17 | 6 GB / 8 GB | 16 GB | SDXL checkpoint |
+  | Sana-Sprint 0.6B | 6 GB / 8 GB | 16 GB | 0.6B DiT + Gemma-2 |
+  Chips: **Fits your PC** (green), **Low VRAM · slower** (amber), **VRAM too low** / **Needs more RAM** /
+  **Not enough disk** / **GPU not supported** (red). The third line shows each part separately, e.g.
+  `VRAM 8/12 GB: tight (offload) · RAM 32/16 GB: OK · Disk 226 GB: OK · CPU 12T: OK`.
+  The *Download* button is disabled when the free disk space cannot hold the model (the text line shows
+  the reason). The model dropdown in the composer appends the same short fit hint, and the
+  **Model & System** popup lists all three models with their chips under **MODEL FIT — THIS PC**.
 - **RUNTIME** — one click downloads the official ComfyUI portable Nvidia build (`Comfy-Org/ComfyUI`
   latest release, ≈2 GB), extracts it with the bundled 7zr, installs the `ComfyUI-GGUF` custom node
   (needed by Z-Image-Turbo) and runs `pip install diffusers accelerate gguf sentencepiece protobuf`
@@ -68,12 +85,18 @@ Android app shows exactly the models this PC can run.
 - Models: **Z-Image-Turbo 6B** (ComfyUI GGUF, 8 steps), **Illustrious XL v17** (ComfyUI SDXL, 28 steps,
   anime tags), **Sana-Sprint 0.6B** (diffusers worker `sana_sprint_server.py`, 2 steps, 1024 px).
   Models that are not installed are marked *“not installed — open Runtimes & Models”*.
-- **Library** (`Pictures\Library`): justified gallery, viewer, prompt sidecars, share dialog
+- **Library** (`Pictures\Library`): justified gallery with a toolbar — **model filter chips with counts**
+  (All / Z-Image / Illustrious / Sana), **prompt search** (with clear button), **newest/oldest sort** —
+  and a live “showing X of Y” subtitle. Viewer: keyboard ←/→ follows the filtered order (skipping locked
+  NSFW items), counter, copy prompt, reveal in Explorer, share, NSFW toggle, full metadata line with the
+  creation date and a **Delete** pill (first click arms *Confirm delete?*, second click moves the PNG and
+  its sidecar JSON to the Windows Recycle Bin and advances to the next image). Share dialog
   (image / image + prompt, copy, save a copy to `Pictures\Library\Shared`, reveal in folder).
 - **NSFW lock** (secret code **385**): mark any image NSFW; locked images are hidden in chat and library
   until unlocked for the session (re-lock button). State is stored in the sidecar JSON.
-- **Model & System popup** (click the VRAM meter): CPU / GPU / RAM / VRAM / disk bars, current model,
-  ComfyUI status, model log.
+- **Model & System popup** (click the VRAM meter): CPU / GPU / RAM / VRAM / disk bars, hardware identity
+  line (CPU model / cores / threads, RAM, app-disk free space), current model, ComfyUI status,
+  **Model fit — this PC** (all three models vs your VRAM/RAM/disk), model log.
 - **Power card** (click the online pill): stop the servers & free GPU VRAM (ComfyUI + SANA worker + LAN
   server) or shut down Windows. The phone gets a clear “servers are stopped” message.
 - **Android link**: LAN server on `:8765` (access code protected), UDP discovery on `:45678`.
@@ -113,7 +136,7 @@ Copy-Item target\release\OpenStudio.exe ..\..\dist\OpenStudio.exe -Force
 # 3) installer / uninstaller
 cd ..\installer
 cargo build --release
-# -> target\release\OpenStudio-Setup.exe  (copy as dist\OpenStudio-Setup-1.2.0.exe for a release)
+# -> target\release\OpenStudio-Setup.exe  (copy as dist\OpenStudio-Setup-1.3.0.exe for a release)
 ```
 
 Build-time assets: `studio/assets/` (fonts, Lucide icon font, model icons, app icon) and

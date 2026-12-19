@@ -24,7 +24,7 @@ include!("prompt_algo.rs");
 // ------------------------------------------------------------------ constants
 const COMFY_URL: &str = "http://127.0.0.1:8188";
 /// Version shown in the UI, sent to the phone and compared with the latest GitHub release.
-const APP_VERSION: &str = "1.2.0";
+const APP_VERSION: &str = "1.3.0";
 const APP_AUTHOR: &str = "mdc385 (Xoventic)";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 
@@ -903,6 +903,11 @@ struct StudioApp {
     lib_res_rx: Receiver<LibRes>,
     lib_viewer: Option<usize>,
     lib_copied: Option<usize>,
+    lib_filter_model: u8, // 0 = all, 1 = Z-Image, 2 = Illustrious, 3 = Sana-Sprint
+    lib_sort_old: bool,
+    lib_query: String,
+    lib_view_list: Vec<usize>,
+    lib_delete_confirm: bool,
     share_open: bool,
     share_with_prompt: bool,
     share_path: String,
@@ -1001,6 +1006,11 @@ impl StudioApp {
             lib_res_rx: lres_rx,
             lib_viewer: None,
             lib_copied: None,
+            lib_filter_model: 0,
+            lib_sort_old: false,
+            lib_query: String::new(),
+            lib_view_list: Vec::new(),
+            lib_delete_confirm: false,
             share_open: false,
             share_with_prompt: false,
             share_path: String::new(),
@@ -1044,11 +1054,59 @@ impl StudioApp {
         load_saved_sessions(&mut app, &ctx);
         sync_prompt_history();
         app.suggestions = compute_suggestions();
+        // hidden diagnostics: open specific UI states at launch for screenshots / self-tests
+        {
+            let args: Vec<String> = std::env::args().collect();
+            if args.iter().any(|a| a == "--open-lib") {
+                app.library_open = true;
+                app.lib_files = scan_library();
+            }
+            if let Some(p) = args.iter().position(|a| a == "--lib-filter") {
+                app.lib_filter_model = args.get(p + 1).and_then(|x| x.parse::<u8>().ok()).unwrap_or(0);
+            }
+            if args.iter().any(|a| a == "--lib-old") {
+                app.lib_sort_old = true;
+            }
+            if let Some(p) = args.iter().position(|a| a == "--lib-query") {
+                app.lib_query = args.get(p + 1).cloned().unwrap_or_default();
+            }
+            if args.iter().any(|a| a == "--gpu-open") {
+                app.gpu_open = true;
+            }
+            if args.iter().any(|a| a == "--mgr-close") {
+                app.mgr_open = false;
+            }
+            if args.iter().any(|a| a == "--model-menu") {
+                app.menu = 1;
+                app.menu_anchor = egui::Rect::from_min_size(egui::pos2(560.0, 700.0), Vec2::new(372.0, 40.0));
+            }
+            if let Some(p) = args.iter().position(|a| a == "--lib-view") {
+                let want = args.get(p + 1).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
+                let n = app.lib_files.len();
+                if n > 0 {
+                    app.library_open = true;
+                    app.lib_viewer = Some(want.min(n - 1));
+                }
+                if args.iter().any(|a| a == "--lib-delconfirm") {
+                    app.lib_delete_confirm = true;
+                }
+            }
+        }
         app
     }
 
     fn lib_item_locked(&self, idx: usize) -> bool {
         self.lib_files.get(idx).map(|it| it.meta.as_ref().map(|m| m.nsfw).unwrap_or(false)).unwrap_or(false) && !self.nsfw_unlocked
+    }
+
+    /// Navigation order for the library viewer: the library as currently filtered + sorted.
+    fn lib_nav_order(&self) -> Vec<usize> {
+        let valid: Vec<usize> = self.lib_view_list.iter().copied().filter(|&i| i < self.lib_files.len()).collect();
+        if valid.is_empty() {
+            (0..self.lib_files.len()).collect()
+        } else {
+            valid
+        }
     }
 
     fn poll_library(&mut self, ctx: &egui::Context) {
@@ -3222,19 +3280,31 @@ fn draw_composer(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Actio
     let ctx = ui.ctx().clone();
     if app.menu == 1 {
         let present = [model_present(ModelKind::ZImage), model_present(ModelKind::Illustrious), model_present(ModelKind::SanaSprint)];
-        let hint = |ok: bool, en: &'static str, ar: &'static str| -> String {
+        let hint = |kind: ModelKind, ok: bool, en: &'static str, ar: &'static str| -> String {
             if ok {
-                ms(en, ar)
+                let gs = gpu_stats().lock().map(|g| g.clone()).unwrap_or_default();
+                let fit = fit_model(kind, &gs);
+                let tag = match fit.level {
+                    FitLevel::Fits => tr("fits your PC", "مناسب لجهازك"),
+                    FitLevel::Tight => tr("low VRAM", "VRAM منخفض"),
+                    FitLevel::NoGpu => tr("no NVIDIA GPU", "بلا كرت NVIDIA"),
+                    FitLevel::NoFit => tr("won't fit", "لا يتناسب"),
+                };
+                if is_ar() {
+                    format!("{ar} · {tag}")
+                } else {
+                    format!("{en} · {tag}")
+                }
             } else {
                 ms("not installed — open Runtimes & Models", "غير مثبت — افتح البرامج والنماذج")
             }
         };
         let opts = vec![
-            MenuOpt { label: "Z-Image-Turbo 6B".into(), hint: hint(present[0], "fast · 8 steps", "سريع · 8 خطوات"), selected: app.model == ModelKind::ZImage, action: Action::SelectModel(ModelKind::ZImage), model: Some(ModelKind::ZImage) },
-            MenuOpt { label: "Illustrious XL v17".into(), hint: hint(present[1], "anime · 28 steps", "أنمي · 28 خطوة"), selected: app.model == ModelKind::Illustrious, action: Action::SelectModel(ModelKind::Illustrious), model: Some(ModelKind::Illustrious) },
-            MenuOpt { label: "Sana-Sprint 0.6B".into(), hint: hint(present[2], "ultra fast · 2 steps", "فائق السرعة · خطوتان"), selected: app.model == ModelKind::SanaSprint, action: Action::SelectModel(ModelKind::SanaSprint), model: Some(ModelKind::SanaSprint) },
+            MenuOpt { label: "Z-Image-Turbo 6B".into(), hint: hint(ModelKind::ZImage, present[0], "fast · 8 steps", "سريع · 8 خطوات"), selected: app.model == ModelKind::ZImage, action: Action::SelectModel(ModelKind::ZImage), model: Some(ModelKind::ZImage) },
+            MenuOpt { label: "Illustrious XL v17".into(), hint: hint(ModelKind::Illustrious, present[1], "anime · 28 steps", "أنمي · 28 خطوة"), selected: app.model == ModelKind::Illustrious, action: Action::SelectModel(ModelKind::Illustrious), model: Some(ModelKind::Illustrious) },
+            MenuOpt { label: "Sana-Sprint 0.6B".into(), hint: hint(ModelKind::SanaSprint, present[2], "ultra fast · 2 steps", "فائق السرعة · خطوتان"), selected: app.model == ModelKind::SanaSprint, action: Action::SelectModel(ModelKind::SanaSprint), model: Some(ModelKind::SanaSprint) },
         ];
-        draw_menu(app, &ctx, "menu_model", app.menu_anchor, 322.0, opts, actions);
+        draw_menu(app, &ctx, "menu_model", app.menu_anchor, 430.0, opts, actions);
     }
     if app.menu == 2 {
         let opts = SIZES
@@ -3790,17 +3860,13 @@ impl eframe::App for StudioApp {
         }
         if self.lib_viewer.is_some() && !self.share_open && !self.pin_open && (arrow_l || arrow_r) {
             if let Some(cur) = self.lib_viewer {
-                let n = self.lib_files.len();
-                if n > 0 {
-                    let mut next = cur;
-                    for _ in 0..n {
-                        next = if arrow_l { (next + n - 1) % n } else { (next + 1) % n };
-                        if !self.lib_item_locked(next) {
-                            break;
-                        }
+                let order = self.lib_nav_order();
+                if let Some(pos) = order.iter().position(|&x| x == cur) {
+                    if let Some(next) = lib_step(self, &order, pos, if arrow_l { -1 } else { 1 }) {
+                        self.lib_viewer = Some(next);
+                        self.lib_copied = None;
+                        self.lib_delete_confirm = false;
                     }
-                    self.lib_viewer = Some(next);
-                    self.lib_copied = None;
                 }
             }
         }
@@ -3826,6 +3892,7 @@ impl eframe::App for StudioApp {
                 self.menu = 0;
             } else if self.lib_viewer.is_some() {
                 self.lib_viewer = None;
+                self.lib_delete_confirm = false;
             } else if self.palette_open {
                 actions.push(Action::ClosePalette);
             } else if self.settings_open {
@@ -4146,6 +4213,10 @@ impl eframe::App for StudioApp {
                 Action::OpenLibrary => {
                     self.library_open = true;
                     self.lib_viewer = None;
+                    self.lib_filter_model = 0;
+                    self.lib_query.clear();
+                    self.lib_copied = None;
+                    self.lib_delete_confirm = false;
                     self.lib_files = scan_library();
                 }
                 Action::OpenLibraryFolder => {
@@ -4276,6 +4347,7 @@ fn migrate_old_outputs() {
 struct LibMeta {
     prompt: String,
     model: String,
+    model_key: String,
     width: u32,
     height: u32,
     seed: u64,
@@ -4309,6 +4381,7 @@ fn read_lib_meta(path: &PathBuf) -> Option<LibMeta> {
     Some(LibMeta {
         prompt: v.get("prompt").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         model: v.get("model").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        model_key: v.get("model_key").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         width: v.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
         height: v.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
         seed: v.get("seed").and_then(|x| x.as_u64()).unwrap_or(0),
@@ -4446,6 +4519,85 @@ fn pill_button(ui: &mut egui::Ui, rect: Rect, id: impl std::hash::Hash + Copy + 
     resp
 }
 
+/// Does a library item pass the current model filter (0 = all, 1..3 = model) and search query?
+fn lib_matches(it: &LibItem, filter: u8, q: &str) -> bool {
+    if filter != 0 {
+        let key = it.meta.as_ref().map(|m| m.model_key.as_str()).unwrap_or("");
+        let short = it.meta.as_ref().map(|m| m.model.as_str()).unwrap_or("");
+        let ok = if !key.is_empty() {
+            match filter {
+                1 => key == ModelKind::ZImage.key(),
+                2 => key == ModelKind::Illustrious.key(),
+                3 => key == ModelKind::SanaSprint.key(),
+                _ => true,
+            }
+        } else {
+            // older sidecars without model_key: fall back to the display name
+            match filter {
+                1 => short.contains("Z-Image"),
+                2 => short.contains("Illustrious"),
+                3 => short.contains("Sana"),
+                _ => true,
+            }
+        };
+        if !ok {
+            return false;
+        }
+    }
+    if q.is_empty() {
+        return true;
+    }
+    let prompt = it.meta.as_ref().map(|m| m.prompt.as_str()).unwrap_or("");
+    let model = it.meta.as_ref().map(|m| m.model.as_str()).unwrap_or("");
+    let hay = format!("{prompt} {model} {}", it.name).to_lowercase();
+    hay.contains(q)
+}
+
+/// Step through the viewer order (dir = -1 / +1) skipping NSFW-locked items.
+fn lib_step(app: &StudioApp, order: &[usize], pos: usize, dir: isize) -> Option<usize> {
+    let n = order.len();
+    if n == 0 {
+        return None;
+    }
+    let mut p = pos as isize;
+    for _ in 0..n {
+        p = (p + dir).rem_euclid(n as isize);
+        let cand = order[p as usize];
+        if cand < app.lib_files.len() && !app.lib_item_locked(cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Danger-coloured capsule button (Recycle Bin delete in the image viewer).
+fn danger_pill_button(ui: &mut egui::Ui, rect: Rect, id: impl std::hash::Hash + Copy + std::fmt::Debug, glyph: Option<&str>, label: &str) -> egui::Response {
+    let resp = ui.interact(rect, ui.id().with(id), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hv = anim_bool(ui.ctx(), ui.id().with(("dangerpill", id)), resp.hovered(), 0.12);
+    let p = ui.painter();
+    let rad = CornerRadius::same((rect.height() * 0.5) as u8);
+    let base = Color32::from_rgba_unmultiplied(120, 44, 44, 70);
+    let hov = rgb(124, 52, 52);
+    p.rect_filled(rect, rad, lerp_color(base, hov, hv));
+    p.rect_stroke(rect, rad, Stroke::new(1.0, lerp_color(rgb(112, 58, 58), c_red(), hv)), egui::StrokeKind::Inside);
+    let fg = lerp_color(c_red(), rgb(255, 222, 222), hv);
+    let rtl = is_ar();
+    let font = FontId::new(12.0, FontFamily::Monospace);
+    if let Some(g) = glyph {
+        let gx = if rtl { rect.right() - 16.0 } else { rect.left() + 16.0 };
+        paint_icon(p, egui::pos2(gx, rect.center().y), g, 13.0, fg);
+    }
+    let x = if rtl {
+        if glyph.is_some() { rect.right() - 28.0 } else { rect.right() - 14.0 }
+    } else if glyph.is_some() {
+        rect.left() + 28.0
+    } else {
+        rect.left() + 14.0
+    };
+    p.text(egui::pos2(x, rect.center().y), if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, label, font, fg);
+    resp
+}
+
 fn draw_library(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action>, ctx: &egui::Context) {
     let rtl = is_ar();
     let t = ctx.input(|i| i.time);
@@ -4453,19 +4605,53 @@ fn draw_library(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
     ui.painter().rect_filled(full, CornerRadius::same(0), c_bg());
     let pad_x = 22.0_f32;
     let header_h = 68.0_f32;
+    let bar_h = 46.0_f32;
     let header = Rect::from_min_max(full.min, egui::pos2(full.right(), full.top() + header_h));
+    let toolbar = Rect::from_min_max(egui::pos2(full.left(), header.bottom()), egui::pos2(full.right(), header.bottom() + bar_h));
     let p = ui.painter().clone();
+
+    // ---- filter / sort / search state ----
+    let total = app.lib_files.len();
+    let mut counts = [0usize; 3];
+    for it in &app.lib_files {
+        let key = it.meta.as_ref().map(|m| m.model_key.as_str()).unwrap_or("");
+        let short = it.meta.as_ref().map(|m| m.model.as_str()).unwrap_or("");
+        let keys = [ModelKind::ZImage.key(), ModelKind::Illustrious.key(), ModelKind::SanaSprint.key()];
+        let names = ["Z-Image", "Illustrious", "Sana"];
+        for i in 0..3 {
+            if key == keys[i] || (key.is_empty() && short.contains(names[i])) {
+                counts[i] += 1;
+            }
+        }
+    }
+    let query = app.lib_query.trim().to_lowercase();
+    let filter = app.lib_filter_model;
+    let mut shown: Vec<usize> = (0..total).filter(|&i| lib_matches(&app.lib_files[i], filter, &query)).collect();
+    if app.lib_sort_old {
+        shown.reverse();
+    }
+    let n_shown = shown.len();
+    app.lib_view_list = shown.clone();
+
     // ---- header text ----
     let title = T(tr("Library", "المكتبة"));
-    let count = app.lib_files.len();
     let count_txt = if is_ar() {
-        format!("{count} صورة")
-    } else if count == 1 {
+        format!("{total} صورة")
+    } else if total == 1 {
         "1 image".to_string()
     } else {
-        format!("{count} images")
+        format!("{total} images")
     };
-    let subtitle = T(&format!("{}  ·  {}", count_txt, library_dir().display()));
+    let sub_raw = if n_shown != total {
+        if is_ar() {
+            format!("عرض {n_shown} من {count_txt} · {}", library_dir().display())
+        } else {
+            format!("showing {n_shown} of {total} · {}", library_dir().display())
+        }
+    } else {
+        format!("{count_txt} · {}", library_dir().display())
+    };
+    let subtitle = T(&sub_raw);
     if rtl {
         p.text(egui::pos2(header.right() - pad_x, header.top() + 25.0), Align2::RIGHT_CENTER, title, FontId::new(20.0, FontFamily::Proportional), c_text());
         p.text(egui::pos2(header.right() - pad_x, header.top() + 47.0), Align2::RIGHT_CENTER, subtitle, FontId::new(11.0, FontFamily::Monospace), c_dim());
@@ -4508,6 +4694,8 @@ fn draw_library(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
     };
     if pill_button(ui, refresh_rect, "lib_refresh", Some(IC_REFRESH), "", false).clicked() {
         app.lib_files = scan_library();
+        app.lib_delete_confirm = false;
+        app.lib_copied = None;
     }
     if pill_button(ui, open_rect, "lib_open_folder", Some(IC_FOLDER_OPEN), &open_lbl, false).clicked() {
         actions.push(Action::OpenLibraryFolder);
@@ -4519,18 +4707,145 @@ fn draw_library(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
             app.share_open = false;
         }
     }
-    ui.painter().line_segment([egui::pos2(full.left(), header.bottom()), egui::pos2(full.right(), header.bottom())], Stroke::new(1.0, c_border()));
-    // reserve the header strip so the scroll area starts right below it
-    ui.allocate_rect(Rect::from_min_max(full.min, egui::pos2(full.right(), header.bottom() + 1.0)), egui::Sense::hover());
 
-    // ---- empty state ----
+    // ---- toolbar: filter chips · search · sort ----
+    p.rect_filled(toolbar, CornerRadius::same(0), rgb(13, 14, 16));
+    p.line_segment([egui::pos2(full.left(), header.bottom() - 0.5), egui::pos2(full.right(), header.bottom() - 0.5)], Stroke::new(1.0, c_border()));
+    p.line_segment([egui::pos2(full.left(), toolbar.bottom() - 0.5), egui::pos2(full.right(), toolbar.bottom() - 0.5)], Stroke::new(1.0, c_border()));
+    let cy = toolbar.center().y;
+    let chip_font = FontId::new(11.0, FontFamily::Name(Arc::from("sans-medium")));
+    let mut chips: Vec<(u8, String)> = vec![(0, format!("{} {}", tr("All", "الكل"), total))];
+    for (i, nm) in ["Z-Image", "Illustrious", "Sana"].iter().enumerate() {
+        if counts[i] > 0 {
+            chips.push(((i + 1) as u8, format!("{nm} {}", counts[i])));
+        }
+    }
+    let mut cx = if rtl { toolbar.right() - pad_x } else { toolbar.left() + pad_x };
+    for (code, label) in &chips {
+        let tw = ui.fonts_mut(|f| f.layout_no_wrap(T(label), chip_font.clone(), c_text()).size().x);
+        let w = tw + 24.0;
+        let rect = Rect::from_min_size(egui::pos2(if rtl { cx - w } else { cx }, cy - 14.0), Vec2::new(w, 28.0));
+        let resp = ui
+            .interact(rect, ui.id().with(("libchip", *code)), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let hv = anim_bool(ctx, ("libchip_hv", *code), resp.hovered(), 0.1);
+        let active = filter == *code;
+        let (bg, bd, fg) = if active {
+            (c_accent_bg(), c_accent_soft(), c_accent())
+        } else {
+            (lerp_color(rgb(18, 20, 23), c_card_hi(), hv), lerp_color(c_border(), c_border_hi(), hv), lerp_color(c_muted(), c_text(), hv))
+        };
+        p.rect_filled(rect, CornerRadius::same(14), bg);
+        p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0, bd), egui::StrokeKind::Inside);
+        p.text(rect.center(), Align2::CENTER_CENTER, T(label), chip_font.clone(), fg);
+        if resp.clicked() {
+            app.lib_filter_model = *code;
+        }
+        cx = if rtl { rect.left() - 6.0 } else { rect.right() + 6.0 };
+    }
+    // sort toggle on the far end
+    let sort_label = if app.lib_sort_old { tr("Oldest first", "الأقدم أولًا") } else { tr("Newest first", "الأحدث أولًا") };
+    let sort_tw = ui.fonts_mut(|f| f.layout_no_wrap(T(sort_label), chip_font.clone(), c_text()).size().x);
+    let sort_w = sort_tw + 24.0 + 16.0;
+    let sort_rect = Rect::from_min_size(
+        egui::pos2(if rtl { toolbar.left() + pad_x } else { toolbar.right() - pad_x - sort_w }, cy - 14.0),
+        Vec2::new(sort_w, 28.0),
+    );
+    let sresp = ui
+        .interact(sort_rect, ui.id().with("libsort"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(T(tr("Toggle order", "تبديل الترتيب")));
+    let shv = anim_bool(ctx, "libsort_hv", sresp.hovered(), 0.1);
+    p.rect_filled(sort_rect, CornerRadius::same(14), lerp_color(rgb(18, 20, 23), c_card_hi(), shv));
+    p.rect_stroke(sort_rect, CornerRadius::same(14), Stroke::new(1.0, lerp_color(c_border(), c_border_hi(), shv)), egui::StrokeKind::Inside);
+    let sfg = lerp_color(c_muted(), c_text(), shv);
+    if rtl {
+        paint_icon(&p, egui::pos2(sort_rect.right() - 14.0, cy), IC_CHEVRON_DOWN, 12.0, c_muted());
+        p.text(egui::pos2(sort_rect.right() - 24.0, cy), Align2::RIGHT_CENTER, T(sort_label), chip_font.clone(), sfg);
+    } else {
+        paint_icon(&p, egui::pos2(sort_rect.left() + 14.0, cy), IC_CHEVRON_DOWN, 12.0, c_muted());
+        p.text(egui::pos2(sort_rect.left() + 24.0, cy), Align2::LEFT_CENTER, T(sort_label), chip_font.clone(), sfg);
+    }
+    if sresp.clicked() {
+        app.lib_sort_old = !app.lib_sort_old;
+    }
+    // search box fills the space between the chips and the sort pill
+    let (sx_left, sx_right) = if rtl {
+        (sort_rect.right() + 6.0, cx + 6.0)
+    } else {
+        (cx + 2.0, sort_rect.left() - 6.0)
+    };
+    let search_w = (sx_right - sx_left).min(240.0);
+    let active_search = !app.lib_query.is_empty();
+    if search_w >= 96.0 {
+        let sr = Rect::from_min_size(egui::pos2(if rtl { sx_right - search_w } else { sx_left }, cy - 15.0), Vec2::new(search_w, 30.0));
+        p.rect_filled(sr, CornerRadius::same(15), rgb(9, 10, 12));
+        let icon_x = if rtl { sr.right() - 15.0 } else { sr.left() + 15.0 };
+        paint_icon(&p, egui::pos2(icon_x, cy), IC_SEARCH, 13.0, c_muted());
+        let side_pad = if active_search { 26.0 } else { 10.0 };
+        let (tr_x, tr_w) = if rtl {
+            (sr.left() + side_pad, search_w - side_pad - 28.0)
+        } else {
+            (sr.left() + 28.0, search_w - 28.0 - side_pad)
+        };
+        let tr_rect = Rect::from_min_size(egui::pos2(tr_x, sr.top() + 6.0), Vec2::new(tr_w.max(10.0), 18.0));
+        let hint_s = T(tr("Search prompts…", "ابحث في الأوصاف…"));
+        let mut ed = egui::TextEdit::singleline(&mut app.lib_query)
+            .frame(egui::Frame::NONE)
+            .hint_text(RichText::new(hint_s).font(FontId::new(11.5, FontFamily::Proportional)).color(c_dim()))
+            .desired_width(f32::INFINITY)
+            .font(FontId::new(12.0, FontFamily::Proportional))
+            .text_color(c_text());
+        if rtl {
+            ed = ed.horizontal_align(egui::Align::RIGHT);
+        }
+        let er = ui.put(tr_rect, ed);
+        let focused = er.has_focus();
+        p.rect_stroke(
+            sr,
+            CornerRadius::same(15),
+            Stroke::new(1.0, if focused { c_accent_soft() } else if active_search { c_border_hi() } else { c_border() }),
+            egui::StrokeKind::Inside,
+        );
+        if active_search {
+            let clr_rect = Rect::from_center_size(egui::pos2(if rtl { sr.left() + 15.0 } else { sr.right() - 15.0 }, cy), Vec2::splat(20.0));
+            let cresp = ui
+                .interact(clr_rect, ui.id().with("libsearch_clear"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            p.circle_filled(clr_rect.center(), 8.5, if cresp.hovered() { c_border_hi() } else { rgb(34, 37, 42) });
+            paint_icon(&p, clr_rect.center(), IC_X, 10.0, c_muted());
+            if cresp.clicked() {
+                app.lib_query.clear();
+            }
+        }
+    }
+    // reserve the header + toolbar strip so the scroll area starts right below it
+    ui.allocate_rect(Rect::from_min_max(full.min, egui::pos2(full.right(), toolbar.bottom() + 1.0)), egui::Sense::hover());
+
+    // ---- empty states ----
     if app.lib_files.is_empty() {
-        let area = Rect::from_min_max(egui::pos2(full.left(), header.bottom()), full.max);
+        let area = Rect::from_min_max(egui::pos2(full.left(), toolbar.bottom()), full.max);
         let c = area.center();
         let p = ui.painter();
         paint_icon(p, egui::pos2(c.x, c.y - 44.0), IC_IMAGES, 42.0, c_dim());
         p.text(egui::pos2(c.x, c.y + 8.0), Align2::CENTER_CENTER, T(tr("No images yet", "لا توجد صور بعد")), FontId::new(16.0, FontFamily::Proportional), c_muted());
         p.text(egui::pos2(c.x, c.y + 34.0), Align2::CENTER_CENTER, T(tr("Every image you create is saved here automatically — in real aspect ratio.", "تُحفظ هنا كل صورة تنشئها تلقائيًا — بنسبة أبعادها الحقيقية.")), FontId::new(12.5, FontFamily::Proportional), c_dim());
+        return;
+    }
+    if shown.is_empty() {
+        let area = Rect::from_min_max(egui::pos2(full.left(), toolbar.bottom()), full.max);
+        let c = area.center();
+        let p = ui.painter().clone();
+        paint_icon(&p, egui::pos2(c.x, c.y - 44.0), IC_SEARCH, 38.0, c_dim());
+        p.text(egui::pos2(c.x, c.y + 4.0), Align2::CENTER_CENTER, T(tr("No images match your search", "لا توجد صور تطابق البحث")), FontId::new(16.0, FontFamily::Proportional), c_muted());
+        p.text(egui::pos2(c.x, c.y + 30.0), Align2::CENTER_CENTER, T(tr("Try another word or clear the filters.", "جرّب كلمة أخرى أو امسح عوامل التصفية.")), FontId::new(12.5, FontFamily::Proportional), c_dim());
+        let lbl = T(tr("Clear filters", "مسح التصفية"));
+        let psz = pill_size(ui, Some(IC_X), &lbl, 32.0);
+        let prect = Rect::from_center_size(egui::pos2(c.x, c.y + 78.0), psz);
+        if pill_button(ui, prect, "lib_clear_filters", Some(IC_X), &lbl, false).clicked() {
+            app.lib_query.clear();
+            app.lib_filter_model = 0;
+        }
         return;
     }
 
@@ -4541,9 +4856,10 @@ fn draw_library(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
     let mut rows: Vec<(Vec<usize>, f32)> = Vec::new();
     let mut cur: Vec<usize> = Vec::new();
     let mut aspect_sum = 0.0_f32;
-    for (i, it) in app.lib_files.iter().enumerate() {
-        let a = it.w as f32 / it.h as f32;
-        cur.push(i);
+    for &idx in &shown {
+        let it = &app.lib_files[idx];
+        let a = it.w as f32 / it.h.max(1) as f32;
+        cur.push(idx);
         aspect_sum += a;
         let n = cur.len() as f32;
         let row_h = (avail_w - gap * (n - 1.0)) / aspect_sum;
@@ -4563,7 +4879,7 @@ fn draw_library(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
         .id_salt("library_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.add_space(pad_x);
                 ui.vertical(|ui| {
@@ -4577,7 +4893,7 @@ fn draw_library(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
                                 Some(it) => it.clone(),
                                 None => continue,
                             };
-                            let tw = rh * (item.w as f32 / item.h as f32);
+                            let tw = rh * (item.w as f32 / item.h.max(1) as f32);
                             let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(tw, *rh));
                             x += tw + gap;
                             if !ui.clip_rect().intersects(rect) && !ui.is_rect_visible(rect) {
@@ -4609,7 +4925,7 @@ fn draw_library(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
                                 }
                             } else {
                                 painter.rect_filled(rect, CornerRadius::same(12), c_card_hi());
-                                if let Some(tex) = lib_request_tex(ctx, &app.lib_tex, &mut app.lib_pending, &app.lib_failed, &app.lib_req_tx, &item.path, 480) {
+                                if let Some(tex) = lib_request_tex(ctx, &app.lib_tex, &mut app.lib_pending, &mut app.lib_failed, &app.lib_req_tx, &item.path, 480) {
                                     let img = egui::Image::new(egui::load::SizedTexture::new(tex.id(), rect.size())).corner_radius(12);
                                     img.paint_at(ui, rect);
                                 } else {
@@ -4638,6 +4954,8 @@ fn draw_library(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
                                 }
                                 if resp.clicked() {
                                     app.lib_viewer = Some(idx);
+                                    app.lib_copied = None;
+                                    app.lib_delete_confirm = false;
                                 }
                             }
                         }
@@ -4651,15 +4969,17 @@ fn draw_library(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
 
 fn draw_lib_viewer(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
     let Some(mut vi) = app.lib_viewer else { return };
-    let n = app.lib_files.len();
-    if n == 0 {
+    if app.lib_files.is_empty() {
         app.lib_viewer = None;
         return;
     }
-    if vi >= n {
-        vi = n - 1;
+    if vi >= app.lib_files.len() {
+        vi = app.lib_files.len() - 1;
         app.lib_viewer = Some(vi);
     }
+    let order = app.lib_nav_order();
+    let n = order.len().max(1);
+    let pos = order.iter().position(|&x| x == vi).unwrap_or(0);
     let item = app.lib_files[vi].clone();
     let item_nsfw = item.meta.as_ref().map(|m| m.nsfw).unwrap_or(false);
     if item_nsfw && !app.nsfw_unlocked {
@@ -4686,8 +5006,8 @@ fn draw_lib_viewer(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<A
             let sc = (avail.width() / iw).min(avail.height() / ih) * (0.96 + 0.04 * ease_out(k));
             let size = Vec2::new((iw * sc).max(1.0), (ih * sc).max(1.0));
             let rect = Rect::from_center_size(avail.center(), size);
-            let full_tex = lib_request_tex(ctx, &app.lib_tex, &mut app.lib_pending, &app.lib_failed, &app.lib_req_tx, &item.path, 0);
-            let draw_tex = full_tex.or_else(|| lib_request_tex(ctx, &app.lib_tex, &mut app.lib_pending, &app.lib_failed, &app.lib_req_tx, &item.path, 480));
+            let full_tex = lib_request_tex(ctx, &app.lib_tex, &mut app.lib_pending, &mut app.lib_failed, &app.lib_req_tx, &item.path, 0);
+            let draw_tex = full_tex.or_else(|| lib_request_tex(ctx, &app.lib_tex, &mut app.lib_pending, &mut app.lib_failed, &app.lib_req_tx, &item.path, 480));
             let painter = ui.painter().with_clip_rect(Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(lw, lh)));
             match draw_tex {
                 Some(tex) => {
@@ -4701,8 +5021,8 @@ fn draw_lib_viewer(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<A
                 }
             }
             painter.rect_stroke(rect, CornerRadius::same(16), Stroke::new(1.0, Color32::from_white_alpha((26.0 * k) as u8)), egui::StrokeKind::Inside);
-            // ---- top-left counter ----
-            let counter = format!("{} / {}", vi + 1, n);
+            // ---- top-left counter (position inside the current filtered order) ----
+            let counter = format!("{} / {}", pos + 1, n);
             painter.text(egui::pos2(origin.x + 26.0, origin.y + 28.0), Align2::LEFT_CENTER, counter, FontId::new(12.0, FontFamily::Monospace), Color32::from_gray(170));
             // ---- close button (physical top-right) ----
             let close_rect = Rect::from_center_size(egui::pos2(origin.x + lw - 36.0, origin.y + 28.0), Vec2::splat(38.0));
@@ -4712,6 +5032,7 @@ fn draw_lib_viewer(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<A
             paint_icon(&painter, close_rect.center(), IC_X, 17.0, Color32::from_gray(236));
             if cr.clicked() {
                 app.lib_viewer = None;
+                app.lib_delete_confirm = false;
             }
             // ---- share button (physical top-right, next to close) ----
             let share_rect = Rect::from_center_size(egui::pos2(origin.x + lw - 82.0, origin.y + 28.0), Vec2::splat(38.0));
@@ -4720,6 +5041,7 @@ fn draw_lib_viewer(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<A
             painter.circle_filled(share_rect.center(), 18.0, lerp_color(Color32::from_rgba_unmultiplied(40, 42, 46, 230), Color32::from_rgba_unmultiplied(64, 66, 72, 240), shv));
             paint_icon(&painter, share_rect.center(), IC_SHARE, 16.0, Color32::from_gray(236));
             if shr.clicked() {
+                app.lib_delete_confirm = false;
                 let pr = item.meta.as_ref().map(|m| m.prompt.clone()).unwrap_or_default();
                 actions.push(Action::ShareImage { path: item.path.to_string_lossy().to_string(), prompt: pr, w: item.w, h: item.h });
             }
@@ -4732,6 +5054,7 @@ fn draw_lib_viewer(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<A
             painter.circle_filled(nsfw_rect.center(), 18.0, nbg);
             paint_icon(&painter, nsfw_rect.center(), IC_LOCK, 16.0, if item_nsfw { rgb(20, 14, 6) } else { Color32::from_gray(236) });
             if nr0.clicked() {
+                app.lib_delete_confirm = false;
                 actions.push(Action::ToggleNsfw { path: item.path.to_string_lossy().to_string(), on: !item_nsfw });
             }
             // ---- prev / next chevrons ----
@@ -4751,22 +5074,51 @@ fn draw_lib_viewer(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<A
             paint_icon(&painter, prev_rect.center(), IC_CHEVRON_LEFT, 22.0, Color32::from_gray((170.0 + 60.0 * phv) as u8));
             paint_icon(&painter, next_rect.center(), IC_CHEVRON_RIGHT, 22.0, Color32::from_gray((170.0 + 60.0 * nhv) as u8));
             if pr.clicked() {
-                let nv = (vi + n - 1) % n;
-                app.lib_viewer = Some(nv);
+                if let Some(nv) = lib_step(app, &order, pos, -1) {
+                    app.lib_viewer = Some(nv);
+                    app.lib_copied = None;
+                    app.lib_delete_confirm = false;
+                }
                 return;
             }
             if nr.clicked() {
-                let nv = (vi + 1) % n;
-                app.lib_viewer = Some(nv);
+                if let Some(nv) = lib_step(app, &order, pos, 1) {
+                    app.lib_viewer = Some(nv);
+                    app.lib_copied = None;
+                    app.lib_delete_confirm = false;
+                }
                 return;
             }
             // click on the dimmed background closes the viewer
             if bg_resp.clicked() && !rect.contains(bg_resp.interact_pointer_pos().unwrap_or(egui::pos2(-1.0, -1.0))) {
                 app.lib_viewer = None;
+                app.lib_delete_confirm = false;
                 return;
             }
+
             // ---- bottom info panel ----
-            let panel_top = origin.y + lh - 118.0;
+            let panel_top = origin.y + lh - 122.0;
+            let open_lbl = T(tr("Open in Explorer", "إظهار في المستكشف"));
+            let copy_lbl = if app.lib_copied == Some(vi) { T(tr("Copied ✓", "تم النسخ ✓")) } else { T(tr("Copy prompt", "نسخ الوصف")) };
+            let del_lbl = if app.lib_delete_confirm { T(tr("Confirm delete?", "تأكيد الحذف؟")) } else { T(tr("Delete", "حذف")) };
+            let osz = pill_size(ui, Some(IC_FOLDER_OPEN), &open_lbl, 32.0);
+            let csz = pill_size(ui, Some(IC_COPY), &copy_lbl, 32.0);
+            let dsz = pill_size(ui, Some(IC_TRASH), &del_lbl, 32.0);
+            let end_w = osz.x + 8.0 + csz.x;
+            let py = panel_top + 14.0;
+            let (open_rect, copy_rect, del_rect) = if rtl {
+                let or = Rect::from_min_size(egui::pos2(origin.x + 26.0, py), osz);
+                let cr2 = Rect::from_min_size(egui::pos2(or.right() + 8.0, py), csz);
+                let dr = Rect::from_min_size(egui::pos2(origin.x + lw - 26.0 - dsz.x, py), dsz);
+                (or, cr2, dr)
+            } else {
+                let or = Rect::from_min_size(egui::pos2(origin.x + lw - 26.0 - osz.x, py), osz);
+                let cr2 = Rect::from_min_size(egui::pos2(or.left() - 8.0 - csz.x, py), csz);
+                let dr = Rect::from_min_size(egui::pos2(origin.x + 26.0, py), dsz);
+                (or, cr2, dr)
+            };
+            let text_left = origin.x + 26.0 + dsz.x + 12.0;
+            let text_right = origin.x + lw - 26.0 - dsz.x - 12.0;
             let prompt_txt = item
                 .meta
                 .as_ref()
@@ -4775,7 +5127,7 @@ fn draw_lib_viewer(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<A
                 .unwrap_or_else(|| tr("(no prompt saved for this image)", "(لا يوجد وصف محفوظ لهذه الصورة)").to_string());
             let pfont = FontId::new(14.5, FontFamily::Proportional);
             let max_lines = 2usize;
-            let text_w = (lw - 260.0).max(160.0);
+            let text_w = (text_right - text_left - end_w - 16.0).max(140.0);
             let mut lines: Vec<String> = Vec::new();
             {
                 let mut cur_l = String::new();
@@ -4805,6 +5157,15 @@ fn draw_lib_viewer(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<A
                     }
                 }
             }
+            for (li, ln) in lines.iter().enumerate() {
+                let ly = panel_top + 22.0 + li as f32 * 21.0;
+                if rtl {
+                    painter.text(egui::pos2(text_right, ly), Align2::RIGHT_CENTER, T(ln), pfont.clone(), c_text().gamma_multiply(k));
+                } else {
+                    painter.text(egui::pos2(text_left, ly), Align2::LEFT_CENTER, ln.clone(), pfont.clone(), c_text().gamma_multiply(k));
+                }
+            }
+            // meta line: model · seed · size · created · filename
             let mut meta_parts: Vec<String> = Vec::new();
             if let Some(m) = &item.meta {
                 if !m.model.is_empty() {
@@ -4815,48 +5176,48 @@ fn draw_lib_viewer(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<A
                 }
             }
             meta_parts.push(format!("{}×{}", item.w, item.h));
+            let created_ms = item.meta.as_ref().map(|m| m.created).filter(|&c| c > 0).unwrap_or(item.mtime);
+            let dstr = fmt_local_datetime(created_ms);
+            if !dstr.is_empty() {
+                meta_parts.push(dstr);
+            }
             meta_parts.push(item.name.clone());
             let meta_line = T(&meta_parts.join("  ·  "));
-            let text_left = origin.x + 26.0;
-            let text_right = origin.x + lw - 26.0;
-            for (li, ln) in lines.iter().enumerate() {
-                let ly = panel_top + 22.0 + li as f32 * 21.0;
-                if rtl {
-                    painter.text(egui::pos2(text_right, ly), Align2::RIGHT_CENTER, T(ln), pfont.clone(), c_text().gamma_multiply(k));
-                } else {
-                    painter.text(egui::pos2(text_left, ly), Align2::LEFT_CENTER, ln.clone(), pfont.clone(), c_text().gamma_multiply(k));
-                }
-            }
-            let meta_y = panel_top + 22.0 + max_lines as f32 * 21.0 + 6.0;
+            let meta_y = panel_top + 22.0 + max_lines as f32 * 21.0 + 4.0;
+            let meta_clip = Rect::from_min_max(egui::pos2(origin.x + 26.0, panel_top + 58.0), egui::pos2(origin.x + lw - 26.0, panel_top + 82.0));
+            let mp = painter.with_clip_rect(meta_clip);
             if rtl {
-                painter.text(egui::pos2(text_right, meta_y), Align2::RIGHT_CENTER, meta_line, FontId::new(11.0, FontFamily::Monospace), c_dim());
+                mp.text(egui::pos2(origin.x + lw - 26.0, meta_y), Align2::RIGHT_CENTER, meta_line, FontId::new(11.0, FontFamily::Monospace), c_dim());
             } else {
-                painter.text(egui::pos2(text_left, meta_y), Align2::LEFT_CENTER, meta_line, FontId::new(11.0, FontFamily::Monospace), c_dim());
+                mp.text(egui::pos2(origin.x + 26.0, meta_y), Align2::LEFT_CENTER, meta_line, FontId::new(11.0, FontFamily::Monospace), c_dim());
             }
-            // action pills on the opposite side of the text block
-            let open_lbl = T(tr("Open in Explorer", "إظهار في المستكشف"));
-            let copy_lbl = if app.lib_copied == Some(vi) { T(tr("Copied ✓", "تم النسخ ✓")) } else { T(tr("Copy prompt", "نسخ الوصف")) };
-            let osz = pill_size(ui, Some(IC_FOLDER_OPEN), &open_lbl, 32.0);
-            let csz = pill_size(ui, Some(IC_COPY), &copy_lbl, 32.0);
-            let py = panel_top + 14.0;
-            let (open_rect, copy_rect) = if rtl {
-                let or = Rect::from_min_size(egui::pos2(origin.x + 26.0, py), osz);
-                let cr2 = Rect::from_min_size(egui::pos2(or.right() + 8.0, py), csz);
-                (or, cr2)
-            } else {
-                let or = Rect::from_min_size(egui::pos2(origin.x + lw - 26.0 - osz.x, py), osz);
-                let cr2 = Rect::from_min_size(egui::pos2(or.left() - 8.0 - csz.x, py), csz);
-                (or, cr2)
-            };
+            // ---- action pills: Copy prompt / Open in Explorer on the end side, Delete on the start side ----
             if pill_button(ui, copy_rect, "libv_copy", Some(IC_COPY), &copy_lbl, false).clicked() {
                 let raw = item.meta.as_ref().map(|m| m.prompt.clone()).unwrap_or_default();
                 if !raw.is_empty() {
                     ui.ctx().copy_text(raw);
                     app.lib_copied = Some(vi);
                 }
+                app.lib_delete_confirm = false;
             }
             if pill_button(ui, open_rect, "libv_open", Some(IC_FOLDER_OPEN), &open_lbl, false).clicked() {
+                app.lib_delete_confirm = false;
                 reveal_in_explorer(&item.path.to_string_lossy());
+            }
+            if danger_pill_button(ui, del_rect, "libv_delete", Some(IC_TRASH), &del_lbl).clicked() {
+                if app.lib_delete_confirm {
+                    // second click: move the PNG + its sidecar JSON to the Recycle Bin, then show the next image
+                    let nxt_path = lib_step(app, &order, pos, 1).and_then(|c| app.lib_files.get(c).map(|it| it.path.clone()));
+                    let jsonp = item.path.with_extension("json");
+                    let _ = recycle_paths(&[item.path.clone(), jsonp]);
+                    app.lib_files = scan_library();
+                    app.lib_copied = None;
+                    app.lib_delete_confirm = false;
+                    let new_vi = nxt_path.and_then(|pp| app.lib_files.iter().position(|it| it.path == pp));
+                    app.lib_viewer = new_vi;
+                } else {
+                    app.lib_delete_confirm = true;
+                }
             }
         });
 }
@@ -5907,6 +6268,15 @@ struct GpuStats {
     ram_used_gb: f32,
     ram_total_gb: f32,
     disks: Vec<DiskInfo>,
+    // static hardware identity (detected once)
+    cpu_name: String,
+    cpu_cores: u32,
+    cpu_threads: u32,
+    gpu_adapters: Vec<String>,
+    // drive that holds the app folder (where the runtime + models live)
+    app_disk_label: String,
+    app_disk_free_gb: f32,
+    app_disk_total_gb: f32,
 }
 static GPU_STATS: OnceLock<Mutex<GpuStats>> = OnceLock::new();
 fn gpu_stats() -> &'static Mutex<GpuStats> {
@@ -6021,6 +6391,14 @@ fn sample_disks() -> Vec<DiskInfo> {
 
 /// Background poller: NVIDIA GPU (VRAM / load / temp / driver) + CPU + RAM + disks every ~1.8s (hidden process).
 fn gpu_monitor() {
+    // static hardware identity once: CPU model / cores / threads + all display adapters
+    let (cpu_name, cpu_cores, cpu_threads, gpu_adapters) = detect_hardware_static();
+    if let Ok(mut st) = gpu_stats().lock() {
+        st.cpu_name = cpu_name;
+        st.cpu_cores = cpu_cores;
+        st.cpu_threads = cpu_threads;
+        st.gpu_adapters = gpu_adapters;
+    }
     let mut cpu_prev: Option<(u64, u64, u64)> = None;
     let _ = sample_cpu(&mut cpu_prev);
     thread::sleep(Duration::from_millis(220));
@@ -6056,14 +6434,281 @@ fn gpu_monitor() {
         let cpu = sample_cpu(&mut cpu_prev);
         let (ram_used, ram_total) = sample_ram();
         let disks = sample_disks();
+        let (app_disk_label, app_disk_free_gb, app_disk_total_gb) = app_drive_space();
         if let Ok(mut st) = gpu_stats().lock() {
             st.cpu_pct = cpu;
             st.ram_used_gb = ram_used;
             st.ram_total_gb = ram_total;
             st.disks = disks;
+            st.app_disk_label = app_disk_label;
+            st.app_disk_free_gb = app_disk_free_gb;
+            st.app_disk_total_gb = app_disk_total_gb;
         }
         thread::sleep(Duration::from_millis(1800));
     }
+}
+
+/// Static hardware identity: CPU name, physical cores, logical threads and display adapter names.
+fn detect_hardware_static() -> (String, u32, u32, Vec<String>) {
+    let mut cpu_name = String::new();
+    let mut cores = 0u32;
+    let mut threads = 0u32;
+    let mut gpus: Vec<String> = Vec::new();
+    let out = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$c = Get-CimInstance Win32_Processor | Select-Object -First 1; $g = @(Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }); Write-Output ('{0}|{1}|{2}|{3}' -f $c.Name, $c.NumberOfCores, $c.NumberOfLogicalProcessors, ($g -join ';'))",
+        ])
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() {
+            let s = String::from_utf8_lossy(&o.stdout);
+            if let Some(line) = s.lines().rev().find(|l| l.matches('|').count() >= 3) {
+                let parts: Vec<&str> = line.split('|').collect();
+                cpu_name = parts[0].split_whitespace().collect::<Vec<_>>().join(" ");
+                cores = parts[1].trim().parse::<u32>().unwrap_or(0);
+                threads = parts[2].trim().parse::<u32>().unwrap_or(0);
+                gpus = parts[3].split(';').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+            }
+        }
+    }
+    if cpu_name.is_empty() {
+        // registry fallback (works without PowerShell)
+        if let Ok(o) = Command::new("reg")
+            .args(["query", r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "/v", "ProcessorNameString"])
+            .creation_flags(0x08000000)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            let s = String::from_utf8_lossy(&o.stdout);
+            for line in s.lines() {
+                if let Some(pos) = line.find("REG_SZ") {
+                    cpu_name = line[pos + 6..].split_whitespace().collect::<Vec<_>>().join(" ");
+                }
+            }
+        }
+    }
+    if threads == 0 {
+        threads = std::thread::available_parallelism().map(|x| x.get() as u32).unwrap_or(0);
+    }
+    if cores == 0 {
+        cores = threads;
+    }
+    (cpu_name, cores, threads, gpus)
+}
+
+/// Free / total space (GiB) on the drive that holds the app folder (models + runtime live there).
+fn app_drive_space() -> (String, f32, f32) {
+    let dir = app_dir();
+    let s = dir.to_string_lossy().to_string();
+    let b = s.as_bytes();
+    let label = if b.len() >= 2 && b[1] == b':' { format!("{}:", (b[0] as char).to_ascii_uppercase()) } else { "C:".to_string() };
+    let root: Vec<u16> = format!("{label}\\").encode_utf16().chain(std::iter::once(0)).collect();
+    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut avail, &mut total, &mut free) } != 0;
+    let gb = 1024.0_f64 * 1024.0 * 1024.0;
+    if ok && total > 0 {
+        (label, (avail as f64 / gb) as f32, (total as f64 / gb) as f32)
+    } else {
+        (label, 0.0, 0.0)
+    }
+}
+
+/// Whole-number GB for display ("8", "12", "226").
+fn fmt_gb0(v: f32) -> String {
+    if !v.is_finite() || v <= 0.0 {
+        "0".to_string()
+    } else {
+        format!("{:.0}", v)
+    }
+}
+
+// ------------------------------------------------------------------ model fit vs this PC
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FitLevel {
+    Fits,
+    Tight,
+    NoFit,
+    NoGpu,
+}
+
+/// Result of checking one model's hardware requirements against the live PC snapshot.
+#[derive(Clone)]
+struct FitInfo {
+    level: FitLevel,
+    cuda: bool,
+    have_vram: f32,
+    vmin: f32,
+    vrec: f32,
+    vram_state: u8, // 0 ok, 1 tight (offload), 2 too low, 3 no CUDA GPU
+    have_ram: f32,
+    need_ram: f32,
+    ram_ok: bool,
+    free_disk: f32,
+    need_disk: f32,
+    disk_ok: bool,
+    threads: u32,
+}
+
+impl FitInfo {
+    fn color(&self) -> Color32 {
+        match self.level {
+            FitLevel::Fits => c_green(),
+            FitLevel::Tight => c_amber(),
+            _ => c_red(),
+        }
+    }
+    fn chip(&self) -> String {
+        match self.level {
+            FitLevel::Fits => T(tr("Fits your PC", "مناسب لجهازك")),
+            FitLevel::Tight => T(tr("Low VRAM · slower", "VRAM منخفض · أبطأ")),
+            FitLevel::NoGpu => T(tr("GPU not supported", "كرت الشاشة غير مدعوم")),
+            FitLevel::NoFit => {
+                if !self.ram_ok {
+                    T(tr("Needs more RAM", "يحتاج ذاكرة أكبر"))
+                } else if !self.disk_ok {
+                    T(tr("Not enough disk", "المساحة لا تكفي"))
+                } else {
+                    T(tr("VRAM too low", "VRAM غير كافٍ"))
+                }
+            }
+        }
+    }
+}
+
+/// Requirements of a model against the current PC: VRAM min/recommended, RAM, free disk.
+///   Z-Image-Turbo 6B : ~9.2 GB weights (DiT + Qwen3-4B encoder) → 8 GB min (offload), 12 GB rec, 16 GB RAM
+///   Illustrious XL   : 6.5 GB SDXL checkpoint               → 6 GB min, 8 GB rec, 16 GB RAM
+///   Sana-Sprint 0.6B : 0.6B DiT + Gemma-2 encoder           → 6 GB min, 8 GB rec, 16 GB RAM
+fn fit_model(kind: ModelKind, gs: &GpuStats) -> FitInfo {
+    let (vmin, vrec, rmin): (f32, f32, f32) = match kind {
+        ModelKind::ZImage => (8.0, 12.0, 16.0),
+        ModelKind::Illustrious => (6.0, 8.0, 16.0),
+        ModelKind::SanaSprint => (6.0, 8.0, 16.0),
+    };
+    let cuda = gs.ok && gs.total_mb > 0;
+    let have_vram = gs.total_mb as f32 / 1024.0;
+    let have_ram = gs.ram_total_gb;
+    let free_disk = gs.app_disk_free_gb;
+    let need_disk = if model_present(kind) { 0.0 } else { model_bytes(kind) as f32 / 1_000_000_000.0 };
+    let vram_state = if !cuda {
+        3
+    } else if have_vram + 0.05 < vmin {
+        2
+    } else if have_vram + 0.05 < vrec {
+        1
+    } else {
+        0
+    };
+    let ram_ok = have_ram <= 0.1 || have_ram + 0.05 >= rmin;
+    let disk_ok = free_disk <= 0.1 || free_disk + 0.05 >= need_disk;
+    let cpu_low = gs.cpu_threads > 0 && gs.cpu_threads < 4;
+    let level = if !cuda {
+        FitLevel::NoGpu
+    } else if vram_state == 2 || !ram_ok || !disk_ok {
+        FitLevel::NoFit
+    } else if vram_state == 1 || cpu_low {
+        FitLevel::Tight
+    } else {
+        FitLevel::Fits
+    };
+    FitInfo { level, cuda, have_vram, vmin, vrec, vram_state, have_ram, need_ram: rmin, ram_ok, free_disk, need_disk, disk_ok, threads: gs.cpu_threads }
+}
+
+// ------------------------------------------------------------------ recycle bin + local time
+#[repr(C)]
+struct ShFileOpStructW {
+    hwnd: *mut std::ffi::c_void,
+    w_func: u32,
+    p_from: *const u16,
+    p_to: *mut u16,
+    f_flags: u16,
+    f_any_operations_aborted: i32,
+    h_name_mappings: *mut std::ffi::c_void,
+    lpsz_progress_title: *mut u16,
+}
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHFileOperationW(lp_file_op: *mut ShFileOpStructW) -> i32;
+}
+
+/// Move files to the Windows Recycle Bin (falls back to permanent delete if the shell call fails).
+fn recycle_paths(paths: &[PathBuf]) -> bool {
+    if paths.is_empty() {
+        return true;
+    }
+    let mut from: Vec<u16> = Vec::new();
+    for p in paths {
+        from.extend(p.to_string_lossy().encode_utf16());
+        from.push(0);
+    }
+    from.push(0);
+    let mut op = ShFileOpStructW {
+        hwnd: std::ptr::null_mut(),
+        w_func: 3, // FO_DELETE
+        p_from: from.as_ptr(),
+        p_to: std::ptr::null_mut(),
+        // FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+        f_flags: 0x0040 | 0x0010 | 0x0004 | 0x0400,
+        f_any_operations_aborted: 0,
+        h_name_mappings: std::ptr::null_mut(),
+        lpsz_progress_title: std::ptr::null_mut(),
+    };
+    let ok = unsafe { SHFileOperationW(&mut op) } == 0 && op.f_any_operations_aborted == 0;
+    if ok {
+        return true;
+    }
+    let mut any = false;
+    for p in paths {
+        any |= std::fs::remove_file(p).is_ok();
+    }
+    any
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct WinFileTime {
+    lo: u32,
+    hi: u32,
+}
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct WinSystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    ms: u16,
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn FileTimeToLocalFileTime(lp_file_time: *const WinFileTime, lp_local_file_time: *mut WinFileTime) -> i32;
+    fn FileTimeToSystemTime(lp_file_time: *const WinFileTime, lp_system_time: *mut WinSystemTime) -> i32;
+}
+
+/// Unix milliseconds → local "YYYY-MM-DD HH:MM" (empty string if unknown).
+fn fmt_local_datetime(ms: u64) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    let ticks = ms.saturating_mul(10_000).saturating_add(116_444_736_000_000_000);
+    let ft = WinFileTime { lo: (ticks & 0xFFFF_FFFF) as u32, hi: (ticks >> 32) as u32 };
+    let mut lft = WinFileTime::default();
+    let mut st = WinSystemTime::default();
+    let ok = unsafe { FileTimeToLocalFileTime(&ft, &mut lft) } != 0 && unsafe { FileTimeToSystemTime(&lft, &mut st) } != 0;
+    if !ok {
+        return String::new();
+    }
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", st.year, st.month, st.day, st.hour, st.minute)
 }
 
 static MODEL_LOG: OnceLock<Mutex<Vec<(u64, String)>>> = OnceLock::new();
@@ -6860,10 +7505,14 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
     let screen = ctx.content_rect();
     let k = anim_bool(ctx, egui::Id::new("mgr_k"), true, 0.16);
     ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("mgr_dim_layer")))
-        .rect_filled(screen, CornerRadius::same(0), Color32::from_black_alpha((130.0 * k) as u8));
+        .rect_filled(screen, CornerRadius::same(0), Color32::from_black_alpha((178.0 * k) as u8));
     let snap = mgr().lock().map(|s| s.clone()).unwrap_or_default();
-    let card_w = 680.0_f32.min(screen.width() - 30.0);
-    let card_h = 596.0_f32.min(screen.height() - 20.0);
+    let gs = gpu_stats().lock().map(|g| g.clone()).unwrap_or_default();
+    let fits: [FitInfo; 3] = [fit_model(ModelKind::ZImage, &gs), fit_model(ModelKind::Illustrious, &gs), fit_model(ModelKind::SanaSprint, &gs)];
+    let has_cuda = gs.ok && gs.total_mb > 0;
+    let detecting = gs.cpu_name.is_empty() && gs.ram_total_gb <= 0.0 && !gs.ok;
+    let card_w = 700.0_f32.min(screen.width() - 24.0);
+    let card_h = 636.0_f32.min(screen.height() - 12.0);
     let card_pos = egui::pos2(screen.center().x - card_w * 0.5, screen.center().y - card_h * 0.5);
     let mut close = false;
     let mut do_check = false;
@@ -6886,9 +7535,22 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
         let x0 = if rtl { right } else { left };
         let al = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
         let trail = |w: f32| if rtl { left } else { right - w };
+        let f_label = FontId::new(10.5, FontFamily::Name(Arc::from("mono-medium")));
         let f_mono = FontId::new(10.5, FontFamily::Monospace);
-        let f_title = FontId::new(14.5, FontFamily::Proportional);
-        // painted pill button
+        let f_mono_s = FontId::new(10.0, FontFamily::Monospace);
+        let f_title = FontId::new(14.0, FontFamily::Name(Arc::from("sans-medium")));
+        let f_btn = FontId::new(11.5, FontFamily::Name(Arc::from("mono-medium")));
+        let f_chip = FontId::new(10.0, FontFamily::Name(Arc::from("mono-medium")));
+        // meters a button's width from its own label (so text can never clip)
+        let btn_w = |ui: &egui::Ui, label: &str, glyph: Option<&str>| -> f32 {
+            let tw = ui.fonts_mut(|f| f.layout_no_wrap(T(label), f_btn.clone(), c_text()).size().x);
+            if glyph.is_some() {
+                (tw + 40.0).ceil()
+            } else {
+                (tw + 28.0).ceil()
+            }
+        };
+        // painted pill button with vertical centring and auto-measured text
         let btn = |ui: &mut egui::Ui, id: &str, rect: Rect, label: &str, glyph: Option<&str>, primary: bool, enabled: bool, danger: bool| -> bool {
             let resp = if enabled {
                 ui.interact(rect, ui.id().with(("mgrbtn", id.to_string())), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -6899,7 +7561,7 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
             let base = if primary { c_accent() } else { rgb(24, 26, 30) };
             let hov = if primary { rgb(255, 190, 110) } else { c_card_hi() };
             let rad = CornerRadius::same((rect.height() * 0.5) as u8);
-            p.rect_filled(rect, rad, if enabled { lerp_color(base, hov, hv) } else { rgb(24, 26, 30) });
+            p.rect_filled(rect, rad, if enabled { lerp_color(base, hov, hv) } else { rgb(22, 24, 27) });
             let stroke = if !enabled {
                 c_border()
             } else if primary {
@@ -6919,16 +7581,17 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
             } else {
                 lerp_color(c_muted(), c_text(), hv)
             };
-            let font = FontId::new(12.0, FontFamily::Monospace);
             let lbl = T(label);
-            let tw = ui.fonts_mut(|f| f.layout_no_wrap(lbl.clone(), font.clone(), fg).size().x);
             if let Some(g) = glyph {
-                let total = tw + 26.0;
-                let sx = rect.center().x - total * 0.5;
-                paint_icon(&p, egui::pos2(sx + 6.0, rect.center().y), g, 11.5, fg);
-                p.text(egui::pos2(sx + 19.0, rect.center().y), Align2::LEFT_CENTER, lbl, font, fg);
+                if rtl {
+                    paint_icon(&p, egui::pos2(rect.right() - 17.0, rect.center().y), g, 12.0, fg);
+                    p.text(egui::pos2(rect.right() - 28.0, rect.center().y), Align2::RIGHT_CENTER, lbl, f_btn.clone(), fg);
+                } else {
+                    paint_icon(&p, egui::pos2(rect.left() + 17.0, rect.center().y), g, 12.0, fg);
+                    p.text(egui::pos2(rect.left() + 28.0, rect.center().y), Align2::LEFT_CENTER, lbl, f_btn.clone(), fg);
+                }
             } else {
-                p.text(rect.center(), Align2::CENTER_CENTER, lbl, font, fg);
+                p.text(rect.center(), Align2::CENTER_CENTER, lbl, f_btn.clone(), fg);
             }
             enabled && resp.clicked()
         };
@@ -6945,28 +7608,86 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
                 p.rect_filled(fr, rad, c_accent());
             }
         };
+        let chip_pill = |rect: Rect, txt: &str, col: Color32| {
+            let (cr, cg, cb) = (col.r(), col.g(), col.b());
+            p.rect_filled(rect, CornerRadius::same((rect.height() * 0.5) as u8), Color32::from_rgba_unmultiplied(cr, cg, cb, 22));
+            p.rect_stroke(rect, CornerRadius::same((rect.height() * 0.5) as u8), Stroke::new(1.0, Color32::from_rgba_unmultiplied(cr, cg, cb, 110)), egui::StrokeKind::Inside);
+            p.text(rect.center(), Align2::CENTER_CENTER, txt.to_string(), f_chip.clone(), col);
+        };
 
         // ---------- header ----------
-        let mut y = card.top() + 14.0;
-        p.text(egui::pos2(x0, y + 16.0), al, T(tr("Runtimes & Models", "البرامج والنماذج")), FontId::new(21.0, FontFamily::Proportional), c_text());
-        let close_rect = Rect::from_center_size(egui::pos2(if rtl { left + 14.0 } else { right - 14.0 }, y + 16.0), Vec2::splat(30.0));
+        let mut y = card.top() + 12.0;
+        p.text(egui::pos2(x0, y + 16.0), al, T(tr("Runtimes & Models", "البرامج والنماذج")), FontId::new(20.0, FontFamily::Name(Arc::from("sans-medium"))), c_text());
+        let close_rect = Rect::from_min_size(egui::pos2(trail(28.0), y + 2.0), Vec2::splat(28.0));
         if btn(ui, "close", close_rect, "", Some(IC_X), false, true, false) {
             close = true;
         }
-        y += 34.0;
+        y += 32.0;
         p.text(
             egui::pos2(x0, y + 8.0),
             al,
-            T(&format!("OpenStudio v{APP_VERSION}  ·  {}", tr("everything is stored inside the app folder", "كل شيء يُحفظ داخل مجلد التطبيق"))),
+            T(&format!("OpenStudio v{APP_VERSION} · {}", tr("everything is stored inside the app folder", "كل شيء يُحفظ داخل مجلد التطبيق"))),
             f_mono.clone(),
             c_dim(),
         );
-        y += 22.0;
+        y += 18.0;
+
+        // ---------- THIS PC (hardware the models will run on) ----------
+        let hrow = Rect::from_min_size(egui::pos2(left, y), Vec2::new(iw, 56.0));
+        p.rect_filled(hrow, CornerRadius::same(12), rgb(20, 22, 26));
+        p.rect_stroke(hrow, CornerRadius::same(12), Stroke::new(1.0, c_border()), egui::StrokeKind::Inside);
+        let (hchip_txt, hchip_col) = if detecting {
+            (T(tr("detecting…", "جارٍ الكشف…")), c_muted())
+        } else if has_cuda {
+            (T(tr("CUDA ready", "CUDA جاهز")), c_green())
+        } else {
+            (T(tr("GPU not supported", "كرت الشاشة غير مدعوم")), c_red())
+        };
+        let hcw = ui.fonts_mut(|f| f.layout_no_wrap(hchip_txt.clone(), f_chip.clone(), hchip_col).size().x) + 28.0;
+        let hcrect = Rect::from_min_size(egui::pos2(trail(hcw + 10.0), hrow.top() + 7.0), Vec2::new(hcw, 22.0));
+        chip_pill(hcrect, &hchip_txt, hchip_col);
+        let hclip = if rtl {
+            Rect::from_min_max(egui::pos2(hrow.left() + 12.0, hrow.top()), egui::pos2(hrow.right() - 12.0, hrow.bottom()))
+        } else {
+            Rect::from_min_max(egui::pos2(hrow.left() + 12.0, hrow.top()), egui::pos2(hcrect.left() - 8.0, hrow.bottom()))
+        };
+        let hp = p.with_clip_rect(hclip);
+        let hcy1 = hrow.top() + 19.0;
+        let hcy2 = hrow.top() + 40.0;
+        let dot_c = if has_cuda { c_green() } else if detecting { c_muted() } else { c_red() };
+        p.circle_filled(egui::pos2(if rtl { hrow.right() - 17.0 } else { hrow.left() + 17.0 }, hcy1), 3.6, dot_c);
+        let htx = if rtl { hrow.right() - 28.0 } else { hrow.left() + 28.0 };
+        let g1: String = if has_cuda {
+            format!("{} · {} GB VRAM · driver {}", gs.name, fmt_gb0(gs.total_mb as f32 / 1024.0), gs.driver)
+        } else if detecting {
+            tr("Detecting your hardware…", "جارٍ الكشف عن عتاد الجهاز…").to_string()
+        } else if gs.gpu_adapters.is_empty() {
+            tr("No NVIDIA GPU detected — CUDA is not available", "لم يُعثر على كرت NVIDIA — CUDA غير متاح").to_string()
+        } else {
+            format!("{}: {} — {}", tr("GPU", "كرت الشاشة"), gs.gpu_adapters.join(", "), tr("no NVIDIA CUDA", "بدون NVIDIA CUDA"))
+        };
+        hp.text(egui::pos2(htx, hcy1), al, T(&g1), FontId::new(13.0, FontFamily::Name(Arc::from("sans-medium"))), c_text());
+        let mut g2_parts: Vec<String> = Vec::new();
+        if !gs.cpu_name.is_empty() {
+            let cpu_short = gs.cpu_name.trim().trim_end_matches(" Processor").trim_end_matches(" CPU").trim();
+            g2_parts.push(format!("{} {} ({}C/{}T)", tr("CPU", "المعالج"), cpu_short, gs.cpu_cores, gs.cpu_threads));
+        }
+        if gs.ram_total_gb > 0.0 {
+            g2_parts.push(format!("{} {} GB ({} GB {})", tr("RAM", "الذاكرة"), fmt_gb0(gs.ram_total_gb), fmt_gb0((gs.ram_total_gb - gs.ram_used_gb).max(0.0)), tr("free", "متاح")));
+        }
+        if gs.app_disk_free_gb > 0.0 {
+            g2_parts.push(format!("{} {} {} GB {}", tr("Disk", "القرص"), gs.app_disk_label, fmt_gb0(gs.app_disk_free_gb), tr("free", "متاح")));
+        }
+        if g2_parts.is_empty() {
+            g2_parts.push(tr("Reading CPU, RAM and disk…", "جارٍ قراءة المعالج والذاكرة والقرص…").to_string());
+        }
+        hp.text(egui::pos2(htx, hcy2), al, T(&g2_parts.join("  ·  ")), f_mono.clone(), c_muted());
+        y += 56.0 + 10.0;
 
         // ---------- RUNTIME ----------
-        p.text(egui::pos2(x0, y + 8.0), al, T(tr("RUNTIME", "البرامج المطلوبة")), f_mono.clone(), c_dim());
-        y += 20.0;
-        let rrow = Rect::from_min_size(egui::pos2(left, y), Vec2::new(iw, 78.0));
+        p.text(egui::pos2(x0, y + 8.0), al, T(tr("RUNTIME", "البرامج المطلوبة")), f_label.clone(), c_muted());
+        y += 18.0;
+        let rrow = Rect::from_min_size(egui::pos2(left, y), Vec2::new(iw, 62.0));
         p.rect_filled(rrow, CornerRadius::same(12), rgb(22, 24, 28));
         p.rect_stroke(rrow, CornerRadius::same(12), Stroke::new(1.0, c_border()), egui::StrokeKind::Inside);
         let rt = &snap.runtime;
@@ -6983,112 +7704,211 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
         } else if let Some(e) = &rt.err {
             (c_red(), T(tr("ComfyUI runtime — install failed", "برنامج ComfyUI — فشل التثبيت")), T(&truncate_chars(e, 76)), c_red())
         } else {
-            (
-                c_amber(),
-                T(tr("ComfyUI runtime — not installed", "برنامج ComfyUI — غير مثبّت")),
-                T(tr("Needed to run the models · ~2 GB download", "مطلوب لتشغيل النماذج · تنزيل ~2 غيغابايت")),
-                c_muted(),
-            )
+            let (sub, col) = if !has_cuda && !detecting {
+                (T(tr("Needed to run the models — no NVIDIA GPU (CUDA) detected on this PC", "مطلوب لتشغيل النماذج — لم يُعثر على كرت NVIDIA (CUDA) على هذا الجهاز")), c_red())
+            } else {
+                (T(tr("Needed to run the models · ~2 GB download · needs an NVIDIA GPU", "مطلوب لتشغيل النماذج · تنزيل ~2 غيغابايت · يحتاج كرت NVIDIA")), c_muted())
+            };
+            (c_amber(), T(tr("ComfyUI runtime — not installed", "برنامج ComfyUI — غير مثبّت")), sub, col)
         };
-        p.circle_filled(egui::pos2(if rtl { rrow.right() - 18.0 } else { rrow.left() + 18.0 }, rrow.top() + 21.0), 4.2, rdot);
+        let rdot_x = if rtl { rrow.right() - 18.0 } else { rrow.left() + 18.0 };
         let rtx = if rtl { rrow.right() - 30.0 } else { rrow.left() + 30.0 };
-        p.text(egui::pos2(rtx, rrow.top() + 21.0), al, rtitle, f_title.clone(), c_text());
-        let rclip = if rtl {
-            Rect::from_min_max(egui::pos2(rrow.left() + 118.0, rrow.top()), egui::pos2(rrow.right() - 12.0, rrow.top() + 54.0))
-        } else {
-            Rect::from_min_max(egui::pos2(rrow.left() + 12.0, rrow.top()), egui::pos2(rrow.right() - 118.0, rrow.top() + 54.0))
-        };
-        p.with_clip_rect(rclip).text(egui::pos2(rtx, rrow.top() + 40.0), al, rsub, f_mono.clone(), rsub_col);
         if rt.active {
-            let brect = Rect::from_min_max(egui::pos2(rrow.left() + 14.0, rrow.top() + 54.0), egui::pos2(rrow.right() - 14.0, rrow.top() + 62.0));
+            p.circle_filled(egui::pos2(rdot_x, rrow.top() + 17.0), 4.0, rdot);
+            p.text(egui::pos2(rtx, rrow.top() + 17.0), al, rtitle, f_title.clone(), c_text());
+            let rclip = Rect::from_min_max(egui::pos2(rrow.left() + 14.0, rrow.top()), egui::pos2(rrow.right() - 14.0, rrow.top() + 40.0));
+            p.with_clip_rect(rclip).text(egui::pos2(rtx, rrow.top() + 34.0), al, rsub, f_mono.clone(), rsub_col);
+            let brect = Rect::from_min_max(egui::pos2(rrow.left() + 14.0, rrow.top() + 42.0), egui::pos2(rrow.right() - 14.0, rrow.top() + 48.0));
             bar(brect, rt.frac());
             let nums = if rt.total > 0 {
                 format!("{} / {}  ·  {:.0}%", fmt_mb(rt.done), fmt_mb(rt.total), rt.frac() * 100.0)
             } else {
                 tr("working…", "جارٍ العمل…").to_string()
             };
-            p.text(egui::pos2(if rtl { brect.right() } else { brect.left() }, rrow.top() + 71.0), al, T(&nums), f_mono.clone(), c_dim());
-        } else if rt_installed {
-            let brect = Rect::from_min_size(egui::pos2(trail(88.0), rrow.top() + 12.0), Vec2::new(88.0, 28.0));
-            if btn(ui, "rt_rm", brect, tr("Remove", "حذف"), Some(IC_TRASH), false, true, true) {
-                do_runtime = 2;
-            }
+            p.text(egui::pos2(if rtl { brect.right() } else { brect.left() }, rrow.top() + 55.0), al, T(&nums), f_mono_s.clone(), c_dim());
         } else {
-            let brect = Rect::from_min_size(egui::pos2(trail(100.0), rrow.top() + 12.0), Vec2::new(100.0, 28.0));
-            let lbl = if rt.err.is_some() { tr("Retry", "إعادة المحاولة") } else { tr("Install", "تثبيت") };
-            if btn(ui, "rt_in", brect, lbl, Some(IC_DOWNLOAD), true, true, false) {
-                do_runtime = 1;
+            let (blbl, bid, bglyph, bprimary, baction) = if rt_installed {
+                (tr("Remove", "حذف"), "rt_rm", Some(IC_TRASH), false, 2u8)
+            } else {
+                (if rt.err.is_some() { tr("Retry", "إعادة المحاولة") } else { tr("Install", "تثبيت") }, "rt_in", Some(IC_DOWNLOAD), true, 1u8)
+            };
+            let bw = btn_w(ui, blbl, bglyph);
+            let brect = Rect::from_min_size(egui::pos2(trail(bw + 12.0), rrow.top() + 17.0), Vec2::new(bw, 28.0));
+            p.circle_filled(egui::pos2(rdot_x, rrow.top() + 21.0), 4.0, rdot);
+            p.text(egui::pos2(rtx, rrow.top() + 21.0), al, rtitle, f_title.clone(), c_text());
+            let rclip = if rtl {
+                Rect::from_min_max(egui::pos2(brect.right() + 8.0, rrow.top() + 28.0), egui::pos2(rrow.right() - 10.0, rrow.bottom()))
+            } else {
+                Rect::from_min_max(egui::pos2(rrow.left() + 12.0, rrow.top() + 28.0), egui::pos2(brect.left() - 8.0, rrow.bottom()))
+            };
+            p.with_clip_rect(rclip).text(egui::pos2(rtx, rrow.top() + 42.0), al, rsub, f_mono.clone(), rsub_col);
+            if btn(ui, bid, brect, blbl, bglyph, bprimary, true, baction == 2) {
+                do_runtime = baction;
             }
         }
-        y += 78.0 + 10.0;
+        y += 62.0 + 10.0;
 
         // ---------- MODELS ----------
         let any_missing = (0..3).any(|i| !model_present(model_from_idx(i)));
         let any_active = snap.models.iter().any(|m| m.active) || snap.runtime.active || snap.update.active;
-        p.text(egui::pos2(x0, y + 11.0), al, T(tr("MODELS", "النماذج")), f_mono.clone(), c_dim());
-        let all_rect = Rect::from_min_size(egui::pos2(trail(114.0), y), Vec2::new(114.0, 24.0));
+        p.text(egui::pos2(x0, y + 11.0), al, T(tr("MODELS", "النماذج")), f_label.clone(), c_muted());
+        let all_lbl = tr("Download all", "تنزيل الكل");
+        let all_w = btn_w(ui, all_lbl, Some(IC_DOWNLOAD));
+        let all_rect = Rect::from_min_size(egui::pos2(trail(all_w), y), Vec2::new(all_w, 24.0));
         let all_enabled = any_missing && !any_active;
-        if btn(ui, "dlall", all_rect, tr("Download all", "تنزيل الكل"), Some(IC_DOWNLOAD), any_missing && !any_active, all_enabled, false) {
+        if btn(ui, "dlall", all_rect, all_lbl, Some(IC_DOWNLOAD), false, all_enabled, false) {
             do_all = true;
         }
         y += 26.0;
         for i in 0..3usize {
             let kind = model_from_idx(i);
             let mp = &snap.models[i];
+            let fit = &fits[i];
             let installed = model_present(kind);
-            let mrow = Rect::from_min_size(egui::pos2(left, y), Vec2::new(iw, 78.0));
+            let mrow = Rect::from_min_size(egui::pos2(left, y), Vec2::new(iw, 80.0));
             p.rect_filled(mrow, CornerRadius::same(12), rgb(22, 24, 28));
             p.rect_stroke(mrow, CornerRadius::same(12), Stroke::new(1.0, c_border()), egui::StrokeKind::Inside);
-            let icon_c = egui::pos2(if rtl { mrow.right() - 32.0 } else { mrow.left() + 32.0 }, mrow.center().y);
-            paint_model_icon(ui, icon_c, kind, 30.0);
-            let mtx = if rtl { mrow.right() - 58.0 } else { mrow.left() + 58.0 };
-            p.text(egui::pos2(mtx, mrow.top() + 20.0), al, T(kind.short()), f_title.clone(), c_text());
-            let sz = fmt_mb(model_bytes(kind));
-            let (msub, msub_col) = if mp.active {
-                (T(&mp.stage), c_accent())
-            } else if let Some(e) = &mp.err {
-                (T(&format!("{}: {}", tr("failed", "فشل"), truncate_chars(e, 72))), c_red())
-            } else if installed {
-                (T(&format!("{} · {}", sz, tr("installed", "مثبّت"))), c_green())
+            let icon_c = egui::pos2(if rtl { mrow.right() - 34.0 } else { mrow.left() + 34.0 }, mrow.center().y);
+            paint_model_icon(ui, icon_c, kind, 32.0);
+            let mtx = if rtl { mrow.right() - 64.0 } else { mrow.left() + 64.0 };
+            let title_cy = mrow.top() + 19.0;
+            let meta_cy = mrow.top() + 40.0;
+            let det_cy = mrow.top() + 60.0;
+
+            // right side of line 1: action button + compatibility chip (auto widths, never clipped)
+            let act_lbl = if installed { tr("Remove", "حذف") } else { tr("Download", "تنزيل") };
+            let act_glyph = if installed { Some(IC_TRASH) } else { Some(IC_DOWNLOAD) };
+            let bw = btn_w(ui, act_lbl, act_glyph);
+            let brect = Rect::from_min_size(egui::pos2(trail(bw + 12.0), title_cy - 14.0), Vec2::new(bw, 28.0));
+            let ctxt = fit.chip();
+            let cw = ui.fonts_mut(|f| f.layout_no_wrap(ctxt.clone(), f_chip.clone(), c_text()).size().x) + 24.0;
+            let crect = Rect::from_min_size(egui::pos2(if rtl { brect.right() + 8.0 } else { brect.left() - 8.0 - cw }, title_cy - 11.0), Vec2::new(cw, 22.0));
+            let tclip = if rtl {
+                Rect::from_min_max(egui::pos2(crect.right() + 6.0, mrow.top()), egui::pos2(mrow.right() - 2.0, mrow.bottom()))
             } else {
-                (T(&format!("{} · {}", sz, tr("not installed", "غير مثبّت"))), c_dim())
+                Rect::from_min_max(egui::pos2(mrow.left() + 2.0, mrow.top()), egui::pos2(crect.left() - 6.0, mrow.bottom()))
             };
-            let mclip = if mp.active {
-                Rect::from_min_max(egui::pos2(mrow.left() + 12.0, mrow.top()), egui::pos2(mrow.right() - 12.0, mrow.top() + 74.0))
-            } else if rtl {
-                Rect::from_min_max(egui::pos2(mrow.left() + 112.0, mrow.top()), egui::pos2(mrow.right() - 12.0, mrow.top() + 74.0))
-            } else {
-                Rect::from_min_max(egui::pos2(mrow.left() + 12.0, mrow.top()), egui::pos2(mrow.right() - 112.0, mrow.top() + 74.0))
-            };
-            p.with_clip_rect(mclip).text(egui::pos2(mtx, mrow.top() + 38.0), al, msub, f_mono.clone(), msub_col);
+            p.with_clip_rect(tclip).text(egui::pos2(mtx, title_cy), al, T(kind.short()), f_title.clone(), c_text());
+            chip_pill(crect, &ctxt, fit.color());
+
             if mp.active {
-                let brect = Rect::from_min_max(egui::pos2(mrow.left() + 14.0, mrow.top() + 52.0), egui::pos2(mrow.right() - 14.0, mrow.top() + 60.0));
-                bar(brect, mp.frac());
+                let mclip = Rect::from_min_max(egui::pos2(mrow.left() + 64.0, mrow.top()), egui::pos2(mrow.right() - 12.0, mrow.bottom()));
+                p.with_clip_rect(mclip).text(egui::pos2(mtx, meta_cy), al, T(&mp.stage), f_mono.clone(), c_accent());
+                let prect = Rect::from_min_max(egui::pos2(mrow.left() + 64.0, mrow.top() + 51.0), egui::pos2(mrow.right() - 14.0, mrow.top() + 57.0));
+                bar(prect, mp.frac());
                 let nums = if mp.total > 0 {
                     format!("{} / {}  ·  {:.0}%", fmt_mb(mp.done), fmt_mb(mp.total), mp.frac() * 100.0)
                 } else {
                     tr("working…", "جارٍ العمل…").to_string()
                 };
-                p.text(egui::pos2(if rtl { brect.right() } else { brect.left() }, mrow.top() + 70.0), al, T(&nums), f_mono.clone(), c_dim());
-            } else if installed {
-                let brect = Rect::from_min_size(egui::pos2(trail(88.0), mrow.top() + 12.0), Vec2::new(88.0, 28.0));
-                if btn(ui, &format!("rm{i}"), brect, tr("Remove", "حذف"), Some(IC_TRASH), false, true, true) {
-                    do_rm = Some(i);
-                }
+                p.text(egui::pos2(mtx, mrow.top() + 68.0), al, T(&nums), f_mono_s.clone(), c_dim());
             } else {
-                let brect = Rect::from_min_size(egui::pos2(trail(104.0), mrow.top() + 12.0), Vec2::new(104.0, 28.0));
-                if btn(ui, &format!("dl{i}"), brect, tr("Download", "تنزيل"), Some(IC_DOWNLOAD), true, true, false) {
-                    do_dl = Some(i);
+                // line 2: size + state, then what the model needs
+                let sz = fmt_mb(model_bytes(kind));
+                let (msub, msub_col) = if let Some(e) = &mp.err {
+                    (T(&format!("{}: {}", tr("failed", "فشل"), truncate_chars(e, 72))), c_red())
+                } else if installed {
+                    (T(&format!("{} · {}", sz, tr("installed", "مثبّت"))), c_green())
+                } else {
+                    (T(&format!("{} · {}", sz, tr("not installed", "غير مثبّت"))), c_dim())
+                };
+                let meta_w = ui.fonts_mut(|f| f.layout_no_wrap(msub.clone(), f_mono.clone(), msub_col).size().x);
+                let needs = if mp.err.is_some() {
+                    String::new()
+                } else if fit.need_disk > 0.0 {
+                    format!("—  {} {:.0} GB VRAM · {:.0} GB RAM · {:.0} GB {}", tr("needs", "يحتاج"), fit.vrec, fit.need_ram, fit.need_disk, tr("disk", "قرص"))
+                } else {
+                    format!("—  {} {:.0} GB VRAM · {:.0} GB RAM", tr("needs", "يحتاج"), fit.vrec, fit.need_ram)
+                };
+                let mclip2 = Rect::from_min_max(egui::pos2(mrow.left() + 12.0, mrow.top()), egui::pos2(mrow.right() - 12.0, mrow.bottom()));
+                let m2 = p.with_clip_rect(mclip2);
+                let nx = if rtl { mtx - meta_w - 8.0 } else { mtx + meta_w + 8.0 };
+                m2.text(egui::pos2(mtx, meta_cy), al, msub, f_mono.clone(), msub_col);
+                if !needs.is_empty() {
+                    m2.text(egui::pos2(nx, meta_cy), al, T(&needs), f_mono_s.clone(), c_dim());
+                }
+                // line 3: per-component hardware check (VRAM · RAM · Disk · CPU)
+                let dim_c = c_dim();
+                let (vram_en, vram_ar, vcol) = if !fit.cuda {
+                    ("VRAM: no NVIDIA GPU".to_string(), "VRAM: لا يوجد كرت NVIDIA".to_string(), c_red())
+                } else if fit.vram_state == 2 {
+                    (format!("VRAM {}/{} GB: too low", fmt_gb0(fit.have_vram), fmt_gb0(fit.vmin)), format!("VRAM {}/{} GB: منخفض جدًا", fmt_gb0(fit.have_vram), fmt_gb0(fit.vmin)), c_red())
+                } else if fit.vram_state == 1 {
+                    (
+                        format!("VRAM {}/{} GB: tight (offload)", fmt_gb0(fit.have_vram), fmt_gb0(fit.vrec)),
+                        format!("VRAM {}/{} GB: ضيق (تفريغ جزئي)", fmt_gb0(fit.have_vram), fmt_gb0(fit.vrec)),
+                        c_amber(),
+                    )
+                } else {
+                    (format!("VRAM {}/{} GB: OK", fmt_gb0(fit.have_vram), fmt_gb0(fit.vrec)), format!("VRAM {}/{} GB: جيد", fmt_gb0(fit.have_vram), fmt_gb0(fit.vrec)), c_green())
+                };
+                let (ram_en, ram_ar, rcol) = if fit.have_ram <= 0.1 {
+                    ("RAM: …".to_string(), "RAM: …".to_string(), dim_c)
+                } else if !fit.ram_ok {
+                    (format!("RAM {}/{} GB: too low", fmt_gb0(fit.have_ram), fmt_gb0(fit.need_ram)), format!("RAM {}/{} GB: منخفضة", fmt_gb0(fit.have_ram), fmt_gb0(fit.need_ram)), c_red())
+                } else {
+                    (format!("RAM {}/{} GB: OK", fmt_gb0(fit.have_ram), fmt_gb0(fit.need_ram)), format!("RAM {}/{} GB: جيد", fmt_gb0(fit.have_ram), fmt_gb0(fit.need_ram)), c_green())
+                };
+                let (dsk_en, dsk_ar, dcol) = if fit.free_disk <= 0.1 {
+                    ("Disk: …".to_string(), "القرص: …".to_string(), dim_c)
+                } else if fit.need_disk <= 0.0 {
+                    (format!("Disk {} GB: OK", fmt_gb0(fit.free_disk)), format!("القرص {} GB: جيد", fmt_gb0(fit.free_disk)), c_green())
+                } else if !fit.disk_ok {
+                    (format!("Disk {}/{} GB: not enough", fmt_gb0(fit.free_disk), fmt_gb0(fit.need_disk)), format!("القرص {}/{} GB: غير كافٍ", fmt_gb0(fit.free_disk), fmt_gb0(fit.need_disk)), c_red())
+                } else {
+                    (format!("Disk {}/{} GB: OK", fmt_gb0(fit.free_disk), fmt_gb0(fit.need_disk)), format!("القرص {}/{} GB: جيد", fmt_gb0(fit.free_disk), fmt_gb0(fit.need_disk)), c_green())
+                };
+                let (cpu_en, cpu_ar, ccol) = if fit.threads == 0 {
+                    ("CPU: …".to_string(), "المعالج: …".to_string(), dim_c)
+                } else if fit.threads < 4 {
+                    (format!("CPU {}T: low", fit.threads), format!("المعالج {} خيوط: منخفض", fit.threads), c_amber())
+                } else {
+                    (format!("CPU {}T: OK", fit.threads), format!("المعالج {} خيوط: جيد", fit.threads), c_green())
+                };
+                let dclip = if rtl {
+                    Rect::from_min_max(egui::pos2(mrow.left() + 10.0, mrow.top() + 46.0), egui::pos2(mtx, mrow.bottom() - 2.0))
+                } else {
+                    Rect::from_min_max(egui::pos2(mtx, mrow.top() + 46.0), egui::pos2(mrow.right() - 10.0, mrow.bottom() - 2.0))
+                };
+                let dp = p.with_clip_rect(dclip);
+                if rtl {
+                    let line = format!("{}  ·  {}  ·  {}  ·  {}", vram_ar, ram_ar, dsk_ar, cpu_ar);
+                    dp.text(egui::pos2(mtx, det_cy), Align2::RIGHT_CENTER, T(&line), f_mono_s.clone(), fit.color());
+                } else {
+                    let sep = "  ·  ";
+                    let mut rx = mtx;
+                    for (j, (tx_, col_)) in [(vram_en, vcol), (ram_en, rcol), (dsk_en, dcol), (cpu_en, ccol)].into_iter().enumerate() {
+                        if j > 0 {
+                            let sw = ui.fonts_mut(|f| f.layout_no_wrap(sep.to_string(), f_mono_s.clone(), dim_c).size().x);
+                            dp.text(egui::pos2(rx, det_cy), Align2::LEFT_CENTER, sep, f_mono_s.clone(), dim_c);
+                            rx += sw;
+                        }
+                        let w = ui.fonts_mut(|f| f.layout_no_wrap(tx_.clone(), f_mono_s.clone(), col_).size().x);
+                        dp.text(egui::pos2(rx, det_cy), Align2::LEFT_CENTER, tx_, f_mono_s.clone(), col_);
+                        rx += w;
+                    }
+                }
+                // action button (Download is disabled when the free disk cannot hold the model)
+                if installed {
+                    if btn(ui, &format!("rm{i}"), brect, act_lbl, act_glyph, false, true, true) {
+                        do_rm = Some(i);
+                    }
+                } else if fit.disk_ok || fit.free_disk <= 0.1 {
+                    if btn(ui, &format!("dl{i}"), brect, act_lbl, act_glyph, true, true, false) {
+                        do_dl = Some(i);
+                    }
+                } else {
+                    let _ = btn(ui, &format!("dl{i}"), brect, act_lbl, act_glyph, true, false, false);
                 }
             }
-            y += 78.0 + 6.0;
+            y += 80.0 + 6.0;
         }
-        y += 4.0;
+        y += 6.0;
 
         // ---------- UPDATE ----------
-        p.text(egui::pos2(x0, y + 8.0), al, T(tr("UPDATE", "التحديثات")), f_mono.clone(), c_dim());
-        y += 20.0;
-        let urow = Rect::from_min_size(egui::pos2(left, y), Vec2::new(iw, 64.0));
+        p.text(egui::pos2(x0, y + 8.0), al, T(tr("UPDATE", "التحديثات")), f_label.clone(), c_muted());
+        y += 18.0;
+        let urow = Rect::from_min_size(egui::pos2(left, y), Vec2::new(iw, 58.0));
         p.rect_filled(urow, CornerRadius::same(12), rgb(22, 24, 28));
         p.rect_stroke(urow, CornerRadius::same(12), Stroke::new(1.0, c_border()), egui::StrokeKind::Inside);
         let up = &snap.update;
@@ -7108,52 +7928,64 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
         } else {
             (T(tr("Installed version", "الإصدار المثبّت")), T(&format!("v{APP_VERSION} · {}", tr("updates come from GitHub releases", "التحديثات من إصدارات GitHub"))), c_muted())
         };
-        let has_btn = !up.active;
-        let uclip = if !has_btn {
-            Rect::from_min_max(egui::pos2(urow.left() + 10.0, urow.top()), egui::pos2(urow.right() - 10.0, urow.bottom()))
-        } else if rtl {
-            Rect::from_min_max(egui::pos2(urow.left() + 148.0, urow.top()), egui::pos2(urow.right() - 12.0, urow.bottom()))
-        } else {
-            Rect::from_min_max(egui::pos2(urow.left() + 12.0, urow.top()), egui::pos2(urow.right() - 148.0, urow.bottom()))
-        };
-        let utp = p.with_clip_rect(uclip);
-        utp.text(egui::pos2(utx, urow.top() + 22.0), al, ut_title, f_title.clone(), c_text());
-        utp.text(egui::pos2(utx, urow.top() + 41.0), al, ut_sub, f_mono.clone(), ut_col);
         if up.active {
-            let brect = Rect::from_min_max(egui::pos2(urow.left() + 14.0, urow.top() + 52.0), egui::pos2(urow.right() - 14.0, urow.top() + 58.0));
+            p.text(egui::pos2(utx, urow.top() + 20.0), al, ut_title, f_title.clone(), c_text());
+            p.text(egui::pos2(utx, urow.top() + 40.0), al, ut_sub, f_mono.clone(), ut_col);
+            let brect = Rect::from_min_max(egui::pos2(urow.left() + 14.0, urow.top() + 47.0), egui::pos2(urow.right() - 14.0, urow.top() + 52.0));
             bar(brect, up.frac());
         } else {
-            let bw = 136.0;
-            let brect = Rect::from_min_size(egui::pos2(trail(bw), urow.top() + 18.0), Vec2::new(bw, 28.0));
-            if let Some(u) = &snap.latest {
+            let (btn_lbl, btn_id): (&str, &'static str) = if let Some(u) = &snap.latest {
                 if u.exe_url.is_some() {
-                    if btn(ui, "do_update", brect, &format!("{} {}", tr("Update to", "تحديث إلى"), u.version), Some(IC_DOWNLOAD), true, true, false) {
-                        do_update = true;
-                    }
+                    (&format!("{} v{}", tr("Update to", "تحديث إلى"), u.version), "do_update")
+                } else {
+                    (tr("Check for updates", "التحقق من التحديثات"), "do_check")
                 }
-            } else if btn(ui, "do_check", brect, tr("Check for updates", "التحقق من التحديثات"), Some(IC_REFRESH), false, !snap.checking, false) {
+            } else {
+                (tr("Check for updates", "التحقق من التحديثات"), "do_check")
+            };
+            let is_update = btn_id == "do_update";
+            let bglyph = if is_update { Some(IC_DOWNLOAD) } else { Some(IC_REFRESH) };
+            let bw = btn_w(ui, btn_lbl, bglyph);
+            let brect = Rect::from_min_size(egui::pos2(trail(bw + 12.0), urow.top() + 15.0), Vec2::new(bw, 28.0));
+            let uclip = if rtl {
+                Rect::from_min_max(egui::pos2(brect.right() + 8.0, urow.top()), egui::pos2(urow.right() - 6.0, urow.bottom()))
+            } else {
+                Rect::from_min_max(egui::pos2(urow.left() + 6.0, urow.top()), egui::pos2(brect.left() - 8.0, urow.bottom()))
+            };
+            let utp = p.with_clip_rect(uclip);
+            utp.text(egui::pos2(utx, urow.top() + 20.0), al, ut_title, f_title.clone(), c_text());
+            utp.text(egui::pos2(utx, urow.top() + 41.0), al, ut_sub, f_mono.clone(), ut_col);
+            if is_update {
+                if btn(ui, btn_id, brect, btn_lbl, bglyph, true, true, false) {
+                    do_update = true;
+                }
+            } else if btn(ui, btn_id, brect, btn_lbl, bglyph, false, !snap.checking, false) {
                 do_check = true;
             }
         }
+        y += 58.0 + 10.0;
 
         // ---------- footer ----------
-        let fy = card.bottom() - 40.0;
-        let f1_x = if rtl { right - 108.0 } else { left };
-        let f2_x = if rtl { right - 108.0 - 114.0 } else { left + 114.0 };
-        let f1 = Rect::from_min_size(egui::pos2(f1_x, fy), Vec2::new(108.0, 28.0));
-        if btn(ui, "open_folder", f1, tr("Open folder", "فتح المجلد"), Some(IC_FOLDER_OPEN), false, true, false) {
+        let fy = y.min(card.bottom() - 40.0);
+        let done_w = 92.0_f32;
+        let done_rect = Rect::from_min_size(egui::pos2(if rtl { left } else { right - done_w }, fy), Vec2::new(done_w, 30.0));
+        if btn(ui, "done", done_rect, tr("Done", "تم"), None, true, true, false) {
+            close = true;
+        }
+        let of_lbl = tr("Open folder", "فتح المجلد");
+        let of_w = btn_w(ui, of_lbl, Some(IC_FOLDER_OPEN));
+        let of_rect = Rect::from_min_size(egui::pos2(if rtl { right - of_w } else { left }, fy), Vec2::new(of_w, 30.0));
+        if btn(ui, "open_folder", of_rect, of_lbl, Some(IC_FOLDER_OPEN), false, true, false) {
             do_folder = true;
         }
         if app_dir().join("uninstall.exe").is_file() {
-            let f2 = Rect::from_min_size(egui::pos2(f2_x, fy), Vec2::new(108.0, 28.0));
-            if btn(ui, "uninstall", f2, tr("Uninstall", "إزالة التطبيق"), Some(IC_TRASH), false, true, true) {
+            let un_lbl = tr("Uninstall", "إزالة التطبيق");
+            let un_w = btn_w(ui, un_lbl, Some(IC_TRASH));
+            let ux = if rtl { of_rect.left() - 8.0 - un_w } else { of_rect.right() + 8.0 };
+            let un_rect = Rect::from_min_size(egui::pos2(ux, fy), Vec2::new(un_w, 30.0));
+            if btn(ui, "uninstall", un_rect, un_lbl, Some(IC_TRASH), false, true, true) {
                 do_uninstall = true;
             }
-        }
-        let dw = 88.0;
-        let done_rect = Rect::from_min_size(egui::pos2(if rtl { left } else { right - dw }, fy), Vec2::new(dw, 28.0));
-        if btn(ui, "done", done_rect, tr("Done", "تم"), None, true, true, false) {
-            close = true;
         }
     });
     // ---- apply the clicks outside the closure
@@ -7199,7 +8031,6 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
         }
     }
 }
-
 fn draw_gpu_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<Action>) {
     if !app.gpu_open {
         return;
@@ -7244,6 +8075,17 @@ fn draw_gpu_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
                         ui.allocate_ui_with_layout(Vec2::new(w, 20.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
                             ui.label(mono(truncate_chars(&info, 64), 11.5, c_muted()));
                         });
+                        if !gs.cpu_name.is_empty() || gs.ram_total_gb > 0.0 {
+                            let hw_raw = format!(
+                                "{} {} · {}C/{}T · {} GB RAM · {} {} {} GB {}",
+                                tr("CPU", "المعالج"), gs.cpu_name, gs.cpu_cores, gs.cpu_threads, fmt_gb0(gs.ram_total_gb),
+                                tr("disk", "القرص"), gs.app_disk_label, fmt_gb0(gs.app_disk_free_gb), tr("free", "متاح")
+                            );
+                            let hw = T(&hw_raw);
+                            ui.allocate_ui_with_layout(Vec2::new(w, 18.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
+                                ui.label(mono(truncate_chars(&hw, 80), 10.5, c_dim()));
+                            });
+                        }
                         ui.add_space(3.0);
                         let light = is_light();
                         let tot = gs.total_mb as f32 / 1024.0;
@@ -7359,6 +8201,55 @@ fn draw_gpu_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
                             ui.label(mono(lbl, 12.0, col));
                             ui.label(mono("·  http://127.0.0.1:8188", 11.0, c_dim()));
                         });
+                    }
+                    ui.add_space(10.0);
+
+                    // ---- model fit: every model vs this PC (VRAM · RAM · disk · CPU) ----
+                    setting_section(ui, tr("MODEL FIT — THIS PC", "ملاءمة النماذج — هذا الجهاز"));
+                    ui.add_space(2.0);
+                    for kind in [ModelKind::ZImage, ModelKind::Illustrious, ModelKind::SanaSprint] {
+                        let fit = fit_model(kind, &gs);
+                        let w = ui.available_width();
+                        let (rect, fresp) = ui.allocate_exact_size(Vec2::new(w, 26.0), egui::Sense::hover());
+                        let p = ui.painter().clone();
+                        let cy = rect.center().y;
+                        paint_model_icon(ui, egui::pos2(if rtl { rect.right() - 12.0 } else { rect.left() + 12.0 }, cy), kind, 18.0);
+                        let name = T(kind.short());
+                        let nf = FontId::new(12.0, FontFamily::Name(Arc::from("sans-medium")));
+                        if rtl {
+                            p.text(egui::pos2(rect.right() - 28.0, cy), Align2::RIGHT_CENTER, name, nf, c_text());
+                        } else {
+                            p.text(egui::pos2(rect.left() + 28.0, cy), Align2::LEFT_CENTER, name, nf, c_text());
+                        }
+                        let chip_txt = fit.chip();
+                        let cf = FontId::new(10.0, FontFamily::Name(Arc::from("mono-medium")));
+                        let cw = ui.fonts_mut(|f| f.layout_no_wrap(chip_txt.clone(), cf.clone(), c_text()).size().x) + 22.0;
+                        let col = fit.color();
+                        let crect = Rect::from_min_size(egui::pos2(if rtl { rect.left() + 6.0 } else { rect.right() - 6.0 - cw }, cy - 10.0), Vec2::new(cw, 20.0));
+                        let (cr, cg, cb) = (col.r(), col.g(), col.b());
+                        p.rect_filled(crect, CornerRadius::same(10), Color32::from_rgba_unmultiplied(cr, cg, cb, 22));
+                        p.rect_stroke(crect, CornerRadius::same(10), Stroke::new(1.0, Color32::from_rgba_unmultiplied(cr, cg, cb, 110)), egui::StrokeKind::Inside);
+                        p.text(crect.center(), Align2::CENTER_CENTER, chip_txt, cf, col);
+                        let need_raw = format!("{} {:.0} GB VRAM · {:.0} GB RAM", tr("needs", "يحتاج"), fit.vrec, fit.need_ram);
+                        let need = T(&need_raw);
+                        let need_font = FontId::new(10.0, FontFamily::Monospace);
+                        let need_w = ui.fonts_mut(|f| f.layout_no_wrap(need.clone(), need_font.clone(), c_dim()).size().x);
+                        let avail_mid = if rtl { crect.right() - (rect.right() - 28.0) } else { crect.left() - (rect.left() + 28.0) };
+                        if avail_mid > need_w + 16.0 {
+                            if rtl {
+                                p.text(egui::pos2(crect.right() + 8.0, cy), Align2::RIGHT_CENTER, need, need_font, c_dim());
+                            } else {
+                                p.text(egui::pos2(crect.left() - 8.0, cy), Align2::RIGHT_CENTER, need, need_font, c_dim());
+                            }
+                        }
+                        let hover_raw = format!(
+                            "{}: {:.0} GB VRAM ({} {:.0} GB) · {} {:.0} / {:.0} GB · {:.0} GB {} · {:.0} GB {}",
+                            kind.short(), fit.have_vram, tr("needs", "يحتاج"), fit.vrec,
+                            tr("RAM", "الذاكرة"), fit.have_ram, fit.need_ram,
+                            fit.free_disk, tr("disk free", "مساحة قرص متاحة"),
+                            fit.need_disk, tr("needs to download", "مطلوب للتنزيل")
+                        );
+                        let _ = fresp.on_hover_text(T(&hover_raw));
                     }
                     ui.add_space(10.0);
 

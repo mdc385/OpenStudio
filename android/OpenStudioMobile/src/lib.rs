@@ -56,7 +56,7 @@ include!("prompt_algo.rs");
 const PASSCODE: &str = "385i22722939";
 const DEFAULT_PORT: u16 = 8765;
 const DISCOVERY_PORT: u16 = 45678;
-const APP_VERSION: &str = "1.2.0";
+const APP_VERSION: &str = "1.3.0";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 const DEVELOPER: &str = "Xoventic";
 
