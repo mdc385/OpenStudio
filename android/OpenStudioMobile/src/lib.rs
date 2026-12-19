@@ -69,7 +69,7 @@ include!("prompt_algo.rs");
 const PASSCODE: &str = "385i22722939";
 const DEFAULT_PORT: u16 = 8765;
 const DISCOVERY_PORT: u16 = 45678;
-const APP_VERSION: &str = "1.5.0";
+const APP_VERSION: &str = "1.6.0";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 const DEVELOPER: &str = "Xoventic";
 
@@ -647,6 +647,9 @@ fn save_chats_m(chats: &[Chat], active: usize) {
                 Item::User(t) => items.push(json!({"k": "u", "t": t})),
                 Item::Asst(m) => {
                     let mut o = json!({"k": "a", "p": m.prompt, "m": m.model, "s": m.size_idx});
+                    if let Some(j) = &m.job_id {
+                        o["jid"] = json!(j);
+                    }
                     match &m.state {
                         AsstState::Done { w, h, secs, path, nsfw, .. } => {
                             o["st"] = json!("done");
@@ -727,7 +730,8 @@ fn load_chats_m() -> (Vec<Chat>, usize) {
                                             AsstState::Failed { err, busy }
                                         }
                                     };
-                                    items.push(Item::Asst(AsstMsg { prompt, model, size_idx, state }));
+                                    let job_id = it.get("jid").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
+                                    items.push(Item::Asst(AsstMsg { prompt, model, size_idx, state, job_id }));
                                 }
                                 _ => {}
                             }
@@ -930,6 +934,8 @@ struct AsstMsg {
     model: usize,
     size_idx: usize,
     state: AsstState,
+    /// PC job id of this image (follow-ups send it back as "base" so the PC edits this image)
+    job_id: Option<String>,
 }
 
 enum Item {
@@ -1220,7 +1226,7 @@ fn net_manager_inner(tx: Sender<Ev>, ctx: egui::Context) {
     }
 }
 
-fn spawn_generate(tx: Sender<Ev>, ctx: egui::Context, chat: usize, item: usize, ip: String, port: u16, prompt: String, model_key: String, size_label: String) {
+fn spawn_generate(tx: Sender<Ev>, ctx: egui::Context, chat: usize, item: usize, ip: String, port: u16, prompt: String, model_key: String, size_label: String, base_id: Option<String>) {
     thread::spawn(move || {
         let tx2 = tx.clone();
         let ctx2 = ctx.clone();
@@ -1229,7 +1235,11 @@ fn spawn_generate(tx: Sender<Ev>, ctx: egui::Context, chat: usize, item: usize, 
         let base = format!("http://{ip}:{port}");
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(25)).build();
         let _ = tx.send(Ev::Traffic { tx: prompt.len() as u64 + 220, rx: 0 });
-        let resp = agent.post(&format!("{base}/api/generate")).send_json(json!({"code": PASSCODE, "prompt": prompt, "model": model_key, "size": size_label}));
+        let mut req = json!({"code": PASSCODE, "prompt": prompt, "model": model_key, "size": size_label});
+        if let Some(b) = &base_id {
+            req["base"] = json!(b);
+        }
+        let resp = agent.post(&format!("{base}/api/generate")).send_json(req);
         let job_id = match resp {
             Ok(r) => {
                 let _ = tx.send(Ev::Traffic { tx: 0, rx: 180 });
@@ -2438,6 +2448,10 @@ impl MobileApp {
                     // only track the job if it still belongs to the current pending item (the user may
                     // have stopped it or deleted its chat before the PC answered)
                     if self.pending.as_ref().map(|(c, i, _)| *c == chat && *i == item).unwrap_or(false) {
+                        if let Some(Item::Asst(m)) = self.chats.get_mut(chat).and_then(|c| c.items.get_mut(item)) {
+                            m.job_id = Some(job_id.clone());
+                        }
+                        self.save_chats();
                         self.pending = Some((chat, item, job_id));
                     }
                 }
@@ -2578,6 +2592,16 @@ impl MobileApp {
         let chat = self.active;
         let model = self.model;
         let size_idx = self.size_idx;
+        // follow-up context: the latest finished image of this chat becomes the edit base for the PC
+        let base_id: Option<String> = self.chats.get(chat).and_then(|c| {
+            c.items.iter().rev().find_map(|it| match it {
+                Item::Asst(m) => match &m.state {
+                    AsstState::Done { .. } => m.job_id.clone(),
+                    _ => None,
+                },
+                _ => None,
+            })
+        });
         if let Some(c) = self.chats.get_mut(chat) {
             if c.title == "New chat" {
                 c.title = truncate_chars(&prompt, 30);
@@ -2589,9 +2613,10 @@ impl MobileApp {
                 model,
                 size_idx,
                 state: AsstState::Pending { started: Instant::now(), stage: "starting".into(), prog: 0.0, eta: None, step: (0, 0), live: false },
+                job_id: None,
             }));
             self.pending = Some((chat, item, String::new()));
-            spawn_generate(self.tx.clone(), ctx.clone(), chat, item, self.conn.ip.clone(), self.conn.port, prompt, MODELS[model].0.to_string(), SIZES[size_idx].0.to_string());
+            spawn_generate(self.tx.clone(), ctx.clone(), chat, item, self.conn.ip.clone(), self.conn.port, prompt, MODELS[model].0.to_string(), SIZES[size_idx].0.to_string(), base_id);
             self.save_chats();
         }
     }
@@ -2610,7 +2635,16 @@ impl MobileApp {
                 m.state = AsstState::Pending { started: Instant::now(), stage: "starting".into(), prog: 0.0, eta: None, step: (0, 0), live: false };
             }
             self.pending = Some((chat, item, String::new()));
-            spawn_generate(self.tx.clone(), ctx.clone(), chat, item, self.conn.ip.clone(), self.conn.port, prompt, MODELS[model].0.to_string(), SIZES[size_idx].0.to_string());
+            let base_id: Option<String> = self.chats.get(chat).and_then(|c| {
+                c.items.iter().take(item).rev().find_map(|it| match it {
+                    Item::Asst(m) => match &m.state {
+                        AsstState::Done { .. } => m.job_id.clone(),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+            });
+            spawn_generate(self.tx.clone(), ctx.clone(), chat, item, self.conn.ip.clone(), self.conn.port, prompt, MODELS[model].0.to_string(), SIZES[size_idx].0.to_string(), base_id);
             self.save_chats();
         }
     }

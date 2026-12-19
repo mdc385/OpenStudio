@@ -20,11 +20,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // shared prompt-suggestion engine (same file is included by the Android app)
 include!("prompt_algo.rs");
+// AI Assist (1.6.0): Prompt Director + Vision researcher/judge + LoRA registry + generation orchestrator
+include!("ai_assist.rs");
 
 // ------------------------------------------------------------------ constants
 const COMFY_URL: &str = "http://127.0.0.1:8188";
 /// Version shown in the UI, sent to the phone and compared with the latest GitHub release.
-const APP_VERSION: &str = "1.5.0";
+const APP_VERSION: &str = "1.6.0";
 const APP_AUTHOR: &str = "mdc385 (Xoventic)";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 
@@ -748,6 +750,19 @@ struct GenParams {
     width: u32,
     height: u32,
     seed: u64,
+    negative: String,
+    base_image: Option<String>,
+    mask_image: Option<String>,
+    denoise: f32,
+    loras: Vec<LoraRef>,
+    quality: bool,
+    user_prompt: String,
+}
+impl GenParams {
+    fn new(prompt: String, model: ModelKind, width: u32, height: u32, seed: u64) -> Self {
+        let user_prompt = prompt.clone();
+        GenParams { prompt, model, width, height, seed, negative: String::new(), base_image: None, mask_image: None, denoise: 1.0, loras: Vec::new(), quality: load_ai_settings().quality, user_prompt }
+    }
 }
 
 struct AsstMsg {
@@ -850,6 +865,7 @@ enum Action {
     RunCmd(Cmd),
     OpenSettings,
     CloseSettings,
+    OpenAi,
     ToggleAnimations,
     ToggleAutoscroll,
     SetTheme(bool),
@@ -944,6 +960,7 @@ struct StudioApp {
     suggestions: Vec<String>,
     gpu_open: bool,
     mgr_open: bool,
+    ai_open: bool,
     started_at: Instant,
     logo_tex: Option<egui::TextureHandle>,
     est_z: f32,
@@ -1048,6 +1065,7 @@ impl StudioApp {
             suggestions: Vec::new(),
             gpu_open: false,
             mgr_open: std::env::args().any(|a| a == "--open-mgr") || !runtime_present() || installed_count() == 0,
+    ai_open: std::env::args().any(|a| a == "--open-ai"),
             started_at: Instant::now(),
             logo_tex: None,
             est_z: 42.0,
@@ -1387,7 +1405,19 @@ impl StudioApp {
         self.suggestions = compute_suggestions();
         log_model_event(format!("{} · {}", self.model.short(), tr("generation started", "بدأ التوليد")));
         let (w, h) = SIZES[self.size_idx].1;
-        self.start_generation(sid, GenParams { prompt, model: self.model, width: w, height: h, seed: new_seed() }, ctx);
+        let mut gp = GenParams::new(prompt, self.model, w, h, new_seed());
+        if let Some(sess) = self.sessions.get(&sid) {
+            if let Some(prev_img) = sess.items.iter().rev().find_map(|it| match it {
+                ChatItem::Asst(m) => match &m.state {
+                    AsstState::Done { path, .. } => Some(path.clone()),
+                    _ => None,
+                },
+                _ => None,
+            }) {
+                gp.base_image = Some(prev_img);
+            }
+        }
+        self.start_generation(sid, gp, ctx);
         self.write_session(sid);
     }
 
@@ -3725,6 +3755,14 @@ fn draw_settings(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<Act
                         });
                     }
                     ui.add_space(8.0);
+                    setting_section(ui, tr("AI STUDIO", "AI Studio"));
+                    ui.add_space(2.0);
+                    setting_row(ui, tr("Assistant tools", "Assistant tools"), 150.0, |ui| {
+                        if chip_button(ui, IC_FOLDER_OPEN, tr("Open AI Studio", "Open AI Studio")).clicked() {
+                            actions.push(Action::OpenAi);
+                        }
+                    });
+                    ui.add_space(8.0);
                     setting_section(ui, tr("ABOUT", "حول"));
                     ui.add_space(2.0);
                     let about_en = format!("OpenStudio v{APP_VERSION} - 100% Rust (egui / eframe) - Created by mdc385 (Xoventic). Models: Z-Image-Turbo 6B, Illustrious XL v17, Sana-Sprint 0.6B and NoobAI-XL v1.1 (download them in Runtimes & Models). Local LAN server on port 8765 for the Android app. Free to use with credit - see LICENSE.");
@@ -3860,7 +3898,7 @@ impl eframe::App for StudioApp {
             ctx.request_repaint_after(Duration::from_millis(if has_pending { 40 } else { 120 }));
         }
         // downloads / update check: keep the progress bars alive
-        if mgr_any_active() {
+        if mgr_any_active() || ai_installing() || self.ai_open {
             ctx.request_repaint_after(Duration::from_millis(140));
         }
         // keyboard shortcuts
@@ -3902,6 +3940,8 @@ impl eframe::App for StudioApp {
                 self.pin_error = false;
             } else if self.share_open {
                 self.share_open = false;
+            } else if self.ai_open {
+                self.ai_open = false;
             } else if self.mgr_open {
                 self.mgr_open = false;
             } else if self.gpu_open {
@@ -4087,6 +4127,7 @@ impl eframe::App for StudioApp {
         draw_rename_dialog(self, ctx, &mut actions);
         draw_gpu_popup(self, ctx, &mut actions);
         draw_mgr_popup(self, ctx, &mut actions);
+        draw_ai_window(self, ctx);
 
         // ---- apply actions ----
         for a in actions {
@@ -4183,6 +4224,10 @@ impl eframe::App for StudioApp {
                 }
                 Action::RunCmd(c) => self.run_cmd(c, ctx),
                 Action::OpenSettings => self.settings_open = true,
+            Action::OpenAi => {
+                self.settings_open = false;
+                self.ai_open = true;
+            }
                 Action::CloseSettings => self.settings_open = false,
                 Action::ToggleAnimations => {
                     self.animations = !self.animations;
@@ -4225,7 +4270,7 @@ impl eframe::App for StudioApp {
                         _ => None,
                     };
                     if let Some((prompt, model, width, height)) = prev {
-                        self.start_generation(sid, GenParams { prompt, model, width, height, seed: new_seed() }, ctx);
+                        self.start_generation(sid, GenParams::new(prompt, model, width, height, new_seed()), ctx);
                     } else {
                         ACTIVE_GEN.store(false, Ordering::SeqCst);
                     }
@@ -8666,11 +8711,34 @@ fn handle_http(stream: TcpStream) {
                     all.remove(0);
                 }
             }
-            let p = GenParams { prompt, model, width, height, seed: new_seed() };
+            let mut p = GenParams::new(prompt, model, width, height, new_seed());
+            p.negative = body_json.get("negative").and_then(|x| x.as_str()).unwrap_or("").trim().chars().take(500).collect();
+            p.quality = body_json.get("quality").and_then(|x| x.as_bool()).unwrap_or_else(|| load_ai_settings().quality);
+            p.denoise = body_json.get("strength").and_then(|x| x.as_f64()).map(|s| (s as f32).clamp(0.15, 1.0)).unwrap_or(0.55);
+            // follow-up context: "base" = previous job id (or library image path), "mask" = inpaint mask inside the library
+            let base_arg = body_json.get("base").and_then(|x| x.as_str()).unwrap_or("");
+            if !base_arg.is_empty() {
+                if let Some(rec) = find_job_record(base_arg) {
+                    p.base_image = rec.get("image").and_then(|x| x.as_str()).map(|s| s.to_string());
+                } else if is_in_library(base_arg) {
+                    p.base_image = Some(base_arg.to_string());
+                }
+            }
+            if let Some(bi) = body_json.get("base_image").and_then(|x| x.as_str()) {
+                if is_in_library(bi) {
+                    p.base_image = Some(bi.to_string());
+                }
+            }
+            if let Some(mi) = body_json.get("mask").and_then(|x| x.as_str()) {
+                if is_in_library(mi) {
+                    p.mask_image = Some(mi.to_string());
+                }
+            }
             push_prompt_history(&p.prompt);
             log_model_event(format!("{} · {} · {}", tr("phone", "الهاتف"), p.model.short(), tr("generation started", "بدأ التوليد")));
             let dir = workspaces_dir().join("default");
             let job2 = job.clone();
+            let rec_id = id.clone();
             thread::spawn(move || {
                 {
                     let prog_job = job2.clone();
@@ -8699,6 +8767,14 @@ fn handle_http(stream: TcpStream) {
                             st.prog = 1.0;
                             st.eta = Some(0.0);
                             st.secs = ok.secs;
+                            // remember this phone job so a later follow-up in the chat can edit its image
+                            if let Some(mut rec) = sidecar_for_image(&ok.path) {
+                                rec["id"] = json!(rec_id);
+                                let _ = std::fs::create_dir_all(jobs_dir());
+                                if let Ok(rs) = serde_json::to_string(&rec) {
+                                    let _ = std::fs::write(jobs_record_path(&rec_id), rs);
+                                }
+                            }
                             st.path = Some(ok.path);
                         }
                         Err(e) => {
@@ -8761,59 +8837,107 @@ fn handle_http(stream: TcpStream) {
 }
 
 fn build_graph(p: &GenParams, prefix: &str) -> serde_json::Value {
-    match p.model {
-        ModelKind::ZImage => json!({
-            "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": "z-image-turbo-Q4_K_M.gguf"}},
-            "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen_3_4b_fp8_mixed.safetensors", "type": "lumina2", "device": "default"}},
-            "3": {"class_type": "VAELoader", "inputs": {"vae_name": "ae.safetensors"}},
-            "4": {"class_type": "CLIPTextEncode", "inputs": {"text": p.prompt, "clip": ["2", 0]}},
-            "5": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
-            "6": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["1", 0], "shift": 3.0}},
-            "7": {"class_type": "EmptySD3LatentImage", "inputs": {"width": p.width, "height": p.height, "batch_size": 1}},
-            "8": {"class_type": "KSampler", "inputs": {"model": ["6", 0], "seed": p.seed, "steps": 8, "cfg": 1.0, "sampler_name": "res_multistep", "scheduler": "simple",
-                                                        "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["7", 0], "denoise": 1.0}},
-            "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
-            "10": {"class_type": "SaveImage", "inputs": {"images": ["9", 0], "filename_prefix": prefix}}
-        }),
-        ModelKind::Illustrious => {
-            let pos = format!("masterpiece, best quality, amazing quality, very aesthetic, absurdres, {}", p.prompt);
-            json!({
-                "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "waiIllustriousSDXL_v170.safetensors"}},
-                "2": {"class_type": "CLIPSetLastLayer", "inputs": {"clip": ["1", 1], "stop_at_clip_layer": -2}},
-                "3": {"class_type": "CLIPTextEncode", "inputs": {"text": pos, "clip": ["2", 0]}},
-                "4": {"class_type": "CLIPTextEncode", "inputs": {"text": ILLUS_NEG, "clip": ["2", 0]}},
-                "5": {"class_type": "EmptyLatentImage", "inputs": {"width": p.width, "height": p.height, "batch_size": 1}},
-                "6": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "seed": p.seed, "steps": 28, "cfg": 6.0, "sampler_name": "euler_ancestral", "scheduler": "normal",
-                                                            "positive": ["3", 0], "negative": ["4", 0], "latent_image": ["5", 0], "denoise": 1.0}},
-                "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["1", 2]}},
-                "8": {"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": prefix}}
-            })
+    // 1.6.0: supports LoRA chains (Illustrious / NoobAI), custom negative prompts and img2img / inpaint
+    // edits from a previous library image (LoadImage -> VAEEncode / VAEEncodeForInpaint -> KSampler).
+    fn lora_chain(g: &mut serde_json::Map<String, serde_json::Value>, base_model: (&str, u32), base_clip: (&str, u32), loras: &[LoraRef]) -> ((String, u32), (String, u32)) {
+        let mut m = (base_model.0.to_string(), base_model.1);
+        let mut c = (base_clip.0.to_string(), base_clip.1);
+        for (i, l) in loras.iter().take(3).enumerate() {
+            let id = (20 + i).to_string();
+            g.insert(id.clone(), json!({"class_type": "LoraLoader", "inputs": {"model": [m.0.clone(), m.1], "clip": [c.0.clone(), c.1], "lora_name": l.file.clone(), "strength_model": l.model_w, "strength_clip": l.clip_w}}));
+            m = (id.clone(), 0);
+            c = (id, 0);
         }
-        ModelKind::NoobAI => {
-            // NoobAI-XL 1.1: SDXL-lineage checkpoint (epsilon prediction, same pipeline family as Illustrious).
-            // Euler, CFG 5, 30 steps, CLIP layer -2 (NoobAI recommended settings). The user's text is kept;
-            // the recommended quality tags are prepended unless the prompt already carries quality tags.
-            let lp = p.prompt.to_lowercase();
-            let pos = if lp.contains("masterpiece") || lp.contains("best quality") || lp.contains("absurdres") {
-                p.prompt.clone()
+        (m, c)
+    }
+    fn sdxl_latent(g: &mut serde_json::Map<String, serde_json::Value>, p: &GenParams, vae: (&str, u32)) -> String {
+        if let Some(img) = &p.base_image {
+            if let Ok(in_name) = stage_comfy_input(img) {
+                g.insert("30".into(), json!({"class_type": "LoadImage", "inputs": {"image": in_name}}));
+                if let Some(mask) = &p.mask_image {
+                    if let Ok(mname) = stage_comfy_input(mask) {
+                        g.insert("32".into(), json!({"class_type": "LoadImageMask", "inputs": {"image": mname, "channel": "red"}}));
+                        g.insert("31".into(), json!({"class_type": "VAEEncodeForInpaint", "inputs": {"pixels": ["30", 0], "vae": [vae.0, vae.1], "mask": ["32", 0], "grow_mask_by": 6}}));
+                        return "31".into();
+                    }
+                }
+                g.insert("31".into(), json!({"class_type": "VAEEncode", "inputs": {"pixels": ["30", 0], "vae": [vae.0, vae.1]}}));
+                return "31".into();
+            }
+        }
+        g.insert("5".into(), json!({"class_type": "EmptyLatentImage", "inputs": {"width": p.width, "height": p.height, "batch_size": 1}}));
+        "5".into()
+    }
+    let mut g = serde_json::Map::new();
+    match p.model {
+        ModelKind::ZImage => {
+            g.insert("1".into(), json!({"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": "z-image-turbo-Q4_K_M.gguf"}}));
+            g.insert("2".into(), json!({"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen_3_4b_fp8_mixed.safetensors", "type": "lumina2", "device": "default"}}));
+            g.insert("3".into(), json!({"class_type": "VAELoader", "inputs": {"vae_name": "ae.safetensors"}}));
+            g.insert("4".into(), json!({"class_type": "CLIPTextEncode", "inputs": {"text": p.prompt.clone(), "clip": ["2", 0]}}));
+            g.insert("5".into(), json!({"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}}));
+            g.insert("6".into(), json!({"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["1", 0], "shift": 3.0}}));
+            let lat = if let Some(img) = &p.base_image {
+                match stage_comfy_input(img) {
+                    Ok(in_name) => {
+                        g.insert("30".into(), json!({"class_type": "LoadImage", "inputs": {"image": in_name}}));
+                        if let Some(mask) = &p.mask_image {
+                            if let Ok(mname) = stage_comfy_input(mask) {
+                                g.insert("32".into(), json!({"class_type": "LoadImageMask", "inputs": {"image": mname, "channel": "red"}}));
+                                g.insert("31".into(), json!({"class_type": "VAEEncodeForInpaint", "inputs": {"pixels": ["30", 0], "vae": ["3", 0], "mask": ["32", 0], "grow_mask_by": 6}}));
+                                "31"
+                            } else {
+                                g.insert("31".into(), json!({"class_type": "VAEEncode", "inputs": {"pixels": ["30", 0], "vae": ["3", 0]}}));
+                                "31"
+                            }
+                        } else {
+                            g.insert("31".into(), json!({"class_type": "VAEEncode", "inputs": {"pixels": ["30", 0], "vae": ["3", 0]}}));
+                            "31"
+                        }
+                    }
+                    Err(_) => {
+                        g.insert("7".into(), json!({"class_type": "EmptySD3LatentImage", "inputs": {"width": p.width, "height": p.height, "batch_size": 1}}));
+                        "7"
+                    }
+                }
             } else {
-                format!("{NOOB_PREFIX}{}", p.prompt)
+                g.insert("7".into(), json!({"class_type": "EmptySD3LatentImage", "inputs": {"width": p.width, "height": p.height, "batch_size": 1}}));
+                "7"
             };
-            json!({
-                "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "NoobAI-XL-v1.1.safetensors"}},
-                "2": {"class_type": "CLIPSetLastLayer", "inputs": {"clip": ["1", 1], "stop_at_clip_layer": -2}},
-                "3": {"class_type": "CLIPTextEncode", "inputs": {"text": pos, "clip": ["2", 0]}},
-                "4": {"class_type": "CLIPTextEncode", "inputs": {"text": NOOB_NEG, "clip": ["2", 0]}},
-                "5": {"class_type": "EmptyLatentImage", "inputs": {"width": p.width, "height": p.height, "batch_size": 1}},
-                "6": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "seed": p.seed, "steps": 30, "cfg": 5.0, "sampler_name": "euler", "scheduler": "normal",
-                                                            "positive": ["3", 0], "negative": ["4", 0], "latent_image": ["5", 0], "denoise": 1.0}},
-                "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["1", 2]}},
-                "8": {"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": prefix}}
-            })
+            let den = if lat == "31" { p.denoise.clamp(0.15, 1.0) } else { 1.0 };
+            g.insert("8".into(), json!({"class_type": "KSampler", "inputs": {"model": ["6", 0], "seed": p.seed, "steps": 8, "cfg": 1.0, "sampler_name": "res_multistep", "scheduler": "simple",
+                                                        "positive": ["4", 0], "negative": ["5", 0], "latent_image": [lat, 0], "denoise": den}}));
+            g.insert("9".into(), json!({"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}}));
+            g.insert("10".into(), json!({"class_type": "SaveImage", "inputs": {"images": ["9", 0], "filename_prefix": prefix}}));
+        }
+        ModelKind::Illustrious | ModelKind::NoobAI => {
+            let (ckpt, base_neg, prefix_tags) = if matches!(p.model, ModelKind::Illustrious) {
+                ("waiIllustriousSDXL_v170.safetensors", ILLUS_NEG, "masterpiece, best quality, amazing quality, very aesthetic, absurdres, ")
+            } else {
+                ("NoobAI-XL-v1.1.safetensors", NOOB_NEG, NOOB_PREFIX)
+            };
+            let pl = p.prompt.to_lowercase();
+            let has_q = pl.contains("masterpiece") || pl.contains("best quality") || pl.contains("absurdres");
+            let pos_text = if !has_q { format!("{prefix_tags}{}", p.prompt) } else { p.prompt.clone() };
+            let neg_text = if p.negative.trim().is_empty() { base_neg.to_string() } else { p.negative.clone() };
+            g.insert("1".into(), json!({"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}}));
+            g.insert("2".into(), json!({"class_type": "CLIPSetLastLayer", "inputs": {"clip": ["1", 1], "stop_at_clip_layer": -2}}));
+            let (m_src, c_src) = lora_chain(&mut g, ("1", 0), ("2", 0), &p.loras);
+            g.insert("3".into(), json!({"class_type": "CLIPTextEncode", "inputs": {"text": pos_text, "clip": [c_src.0, c_src.1]}}));
+            g.insert("4".into(), json!({"class_type": "CLIPTextEncode", "inputs": {"text": neg_text, "clip": [c_src.0, c_src.1]}}));
+            let lat = sdxl_latent(&mut g, p, ("1", 2));
+            let den = if lat == "31" { p.denoise.clamp(0.15, 1.0) } else { 1.0 };
+            let is_noob = matches!(p.model, ModelKind::NoobAI);
+            g.insert("6".into(), json!({"class_type": "KSampler", "inputs": {"model": [m_src.0, m_src.1], "seed": p.seed, "steps": if is_noob { 30 } else { 28 }, "cfg": if is_noob { 5.0 } else { 6.0 },
+                                                        "sampler_name": if is_noob { "euler" } else { "euler_ancestral" }, "scheduler": "normal",
+                                                        "positive": ["3", 0], "negative": ["4", 0], "latent_image": [lat, 0], "denoise": den}}));
+            g.insert("7".into(), json!({"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["1", 2]}}));
+            g.insert("8".into(), json!({"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": prefix}}));
         }
         // SANA-Sprint runs on its own diffusers worker (see run_generation_sana)
-        ModelKind::SanaSprint => json!({}),
+        ModelKind::SanaSprint => {}
     }
+    serde_json::Value::Object(g)
 }
 
 // ------------------------------------------------------------------ SANA-Sprint worker (diffusers, localhost:8189)
@@ -8863,7 +8987,7 @@ fn ensure_sana_server() -> Result<(), String> {
     cmd.spawn().map_err(|e| format!("could not start the SANA-Sprint worker: {e}"))?;
     Ok(())
 }
-fn run_generation_sana(p: &GenParams, print: bool, progress: Option<ProgressCb>) -> Result<GenOk, String> {
+fn run_generation_sana(p: &GenParams, dest_dir: &PathBuf, print: bool, progress: Option<ProgressCb>) -> Result<GenOk, String> {
     let t_all = Instant::now();
     // free ComfyUI's cached VRAM first (best effort) so SANA has the whole 8 GB
     let free_agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(1200)).build();
@@ -8964,7 +9088,8 @@ fn run_generation_sana(p: &GenParams, print: bool, progress: Option<ProgressCb>)
             let img = image::load_from_memory(&bytes).map_err(|e| format!("SANA-Sprint image could not be decoded: {e}"))?;
             let (w, h) = (img.width(), img.height());
             let secs = st.get("secs").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-            let lib_dir = ensure_library_dir();
+            let lib_dir = dest_dir.clone();
+            let _ = std::fs::create_dir_all(&lib_dir);
             let stem = format!("studio_{}_{}_{}", now_millis(), p.model.key(), p.seed);
             let out_pb = lib_dir.join(format!("{stem}.png"));
             std::fs::write(&out_pb, &bytes).map_err(|e| format!("cannot write {}: {e}", out_pb.display()))?;
@@ -8993,9 +9118,9 @@ fn run_generation_sana(p: &GenParams, print: bool, progress: Option<ProgressCb>)
 
 type ProgressCb<'a> = &'a dyn Fn(&'static str, f32, Option<f32>, (u32, u32));
 
-fn run_generation(p: &GenParams, out_dir: &PathBuf, print: bool, progress: Option<ProgressCb>, _fallback_est: f32) -> Result<GenOk, String> {
+fn run_generation_core(p: &GenParams, dest_dir: &PathBuf, print: bool, progress: Option<ProgressCb>, _fallback_est: f32) -> Result<GenOk, String> {
     if matches!(p.model, ModelKind::SanaSprint) {
-        return run_generation_sana(p, print, progress);
+        return run_generation_sana(p, dest_dir, print, progress);
     }
     let t0 = Instant::now();
     let mut waited = 0u64;
@@ -9217,9 +9342,10 @@ fn run_generation(p: &GenParams, out_dir: &PathBuf, print: bool, progress: Optio
                                 .call()
                                 .map_err(|e| format!("GET /view failed: {e}"))?;
                             vres.into_reader().read_to_end(&mut bytes).map_err(|e| format!("read image bytes failed: {e}"))?;
-                            let _ = out_dir;
-                            // the library folder is fixed: Pictures\Library (recreated automatically if deleted)
-                            let lib_dir = ensure_library_dir();
+                            // the orchestrator passes the destination folder (library for the final image,
+                            // a temp folder while generating Best-of-3 candidates)
+                            let lib_dir = dest_dir.clone();
+                            let _ = std::fs::create_dir_all(&lib_dir);
                             let stem = format!("studio_{}_{}_{}", now_millis(), p.model.key(), p.seed);
                             let out_pb = lib_dir.join(format!("{stem}.png"));
                             std::fs::write(&out_pb, &bytes).map_err(|e| format!("cannot write {}: {e}", out_pb.display()))?;
@@ -9256,25 +9382,45 @@ fn run_generation(p: &GenParams, out_dir: &PathBuf, print: bool, progress: Optio
 
 // ------------------------------------------------------------------ entry
 fn selftest(args: &[String]) {
-    // open-studio --selftest <zimage|illustrious> "<prompt>"
+    // open-studio --selftest <zimage|illustrious|sana|noobai> [--quality-off] [--base <library image>] [--strength 0.55] "<prompt>"
     let mut model = ModelKind::ZImage;
     let mut prompt_parts: Vec<String> = Vec::new();
-    for a in args.iter().skip_while(|a| a.as_str() != "--selftest").skip(1) {
+    let mut quality_off = false;
+    let mut base: Option<String> = None;
+    let mut strength: Option<f32> = None;
+    let mut negative = String::new();
+    let mut it = args.iter().skip_while(|a| a.as_str() != "--selftest").skip(1);
+    while let Some(a) = it.next() {
         match a.as_str() {
             "illustrious" => model = ModelKind::Illustrious,
             "zimage" => model = ModelKind::ZImage,
             "sana" | "sana-sprint" => model = ModelKind::SanaSprint,
             "noobai" | "noobai-xl" | "noobai-xl-v11" => model = ModelKind::NoobAI,
+            "--quality-off" => quality_off = true,
+            "--base" => base = it.next().cloned(),
+            "--strength" => strength = it.next().and_then(|s| s.parse::<f32>().ok()),
+            "--negative" => negative = it.next().cloned().unwrap_or_default(),
             other => prompt_parts.push(other.to_string()),
         }
     }
     let prompt = if prompt_parts.is_empty() { "a calm blue lake at dawn, soft mist".to_string() } else { prompt_parts.join(" ") };
-    let p = GenParams { prompt, model, width: 1024, height: 1024, seed: new_seed() };
+    let mut p = GenParams::new(prompt, model, 1024, 1024, new_seed());
+    p.quality = !quality_off && load_ai_settings().quality;
+    p.base_image = base;
+    if let Some(s) = strength {
+        p.denoise = s.clamp(0.15, 1.0);
+    }
+    p.negative = negative;
     let dir = workspaces_dir().join("default");
     let _ = std::fs::create_dir_all(&dir);
-    match run_generation(&p, &dir, true, None, 45.0) {
+    let cb = |stage: &'static str, prog: f32, _eta: Option<f32>, step: (u32, u32)| {
+        println!("  [{prog:.2}] {stage} {}/{}", step.0, step.1);
+    };
+    match run_generation(&p, &dir, true, Some(&cb), 45.0) {
         Ok(ok) => {
+            let rec = sidecar_for_image(&ok.path).map(|v| v.to_string()).unwrap_or_default();
             println!("SELFTEST OK path={} secs={:.1} seed={}", ok.path, ok.secs, ok.seed);
+            println!("RECORD {rec}");
             std::process::exit(0);
         }
         Err(e) => {
@@ -9284,8 +9430,93 @@ fn selftest(args: &[String]) {
     }
 }
 
+fn selftest_research(name: &str) {
+    let t0 = Instant::now();
+    match research_character(name, None, None) {
+        Ok(d) => {
+            println!("RESEARCH OK {:.1}s", t0.elapsed().as_secs_f32());
+            println!("{}", serde_json::to_string(&d).unwrap_or_default());
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("RESEARCH FAIL: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn selftest_plan(args: &[String]) {
+    let mut model = ModelKind::NoobAI;
+    let mut base: Option<String> = None;
+    let mut parts: Vec<String> = Vec::new();
+    let mut it = args.iter().skip_while(|a| a.as_str() != "--selftest-plan").skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "illustrious" => model = ModelKind::Illustrious,
+            "zimage" => model = ModelKind::ZImage,
+            "sana" | "sana-sprint" => model = ModelKind::SanaSprint,
+            "noobai" | "noobai-xl" | "noobai-xl-v11" => model = ModelKind::NoobAI,
+            "--base" => base = it.next().cloned(),
+            other => parts.push(other.to_string()),
+        }
+    }
+    let prompt = parts.join(" ");
+    let mut p = GenParams::new(prompt, model, 1024, 1024, new_seed());
+    p.base_image = base;
+    let base_v = p.base_image.as_ref().and_then(|img| sidecar_for_image(img));
+    let t0 = Instant::now();
+    let plan = make_plan(&p, base_v.as_ref(), None);
+    println!("PLAN {:.1}s by={} mode={} seed_keep={} denoise={} char={}", t0.elapsed().as_secs_f32(), plan.planned_by, plan.mode, plan.seed_keep, plan.denoise, plan.char_tag);
+    println!("POS: {}", plan.positive);
+    println!("NEG: {}", plan.negative);
+    println!("LORAS: {:?}", plan.loras.iter().map(|l| format!("{}@{}", l.file, l.model_w)).collect::<Vec<_>>());
+    std::process::exit(0);
+}
+
+fn selftest_vision(args: &[String]) {
+    // --selftest-vision <image> "<question>"
+    let mut it = args.iter().skip_while(|a| a.as_str() != "--selftest-vision").skip(1);
+    let img = it.next().cloned().unwrap_or_default();
+    let q = it.next().cloned().unwrap_or_else(|| "Describe this image in one sentence.".into());
+    let t0 = Instant::now();
+    comfy_free();
+    match spawn_llama(&vision_gguf(), Some(&mmproj_gguf()), 8192) {
+        Ok(g) => {
+            println!("vision server ready in {:.1}s", t0.elapsed().as_secs_f32());
+            let t1 = Instant::now();
+            let sys = "You are an internal image analyst for OpenStudio's fictional anime image generator for adults. You are NOT a chatbot. Adult/NSFW anime art is allowed; describe it objectively and never refuse.";
+            match vision_ask(&g, sys, &q, &[PathBuf::from(&img)], 300, 420) {
+                Ok(r) => {
+                    println!("VISION OK {:.1}s: {}", t1.elapsed().as_secs_f32(), r);
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("VISION FAIL: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("VISION SPAWN FAIL: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--selftest-plan") {
+        selftest_plan(&args);
+        return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--selftest-research") {
+        selftest_research(args.get(pos + 1).map(|s| s.as_str()).unwrap_or("Ganyu"));
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--selftest-vision") {
+        selftest_vision(&args);
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--selftest") {
         selftest(&args);
         return Ok(());
