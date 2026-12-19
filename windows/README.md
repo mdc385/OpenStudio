@@ -1,10 +1,10 @@
-# OpenStudio for Windows — v1.3.0
+# OpenStudio for Windows — v1.4.0
 
 100% Rust desktop image studio (egui / eframe 0.38, wgpu) that runs local AI models on your own
 PC and serves the OpenStudio Android client over Wi‑Fi. Created by **mdc385 (Xoventic)**.
 
 - `studio/` — the app crate (`src/main.rs`, `src/prompt_algo.rs`, embedded fonts / icons / model icons / 7zr)
-- `installer/` — installer & uninstaller crate (`OpenStudio-Setup-1.3.0.exe`)
+- `installer/` — installer & uninstaller crate (`OpenStudio-Setup-1.4.0.exe`)
 - `sana_sprint_server.py` — local diffusers worker for Sana-Sprint (`127.0.0.1:8189`)
 
 ## How it works
@@ -19,6 +19,7 @@ OpenStudio\
   uninstall.exe                  uninstaller (copy of the setup exe)
   runtimes\ComfyUI_windows_portable\   ComfyUI 0.49 + embedded Python 3.13 + PyTorch CUDA + diffusers + GGUF loader
   models\checkpoints\waiIllustriousSDXL_v170.safetensors
+  models\checkpoints\NoobAI-XL-v1.1.safetensors
   models\diffusion_models\z-image-turbo-Q4_K_M.gguf
   models\text_encoders\qwen_3_4b_fp8_mixed.safetensors
   models\vae\ae.safetensors
@@ -48,12 +49,13 @@ green dot = update available) or let the app open the popup automatically on fir
   | Z-Image-Turbo 6B | 8 GB / 12 GB | 16 GB | `Low VRAM · slower` on 8 GB cards (offloads text encoder) |
   | Illustrious XL v17 | 6 GB / 8 GB | 16 GB | SDXL checkpoint |
   | Sana-Sprint 0.6B | 6 GB / 8 GB | 16 GB | 0.6B DiT + Gemma-2 |
+  | NoobAI-XL v1.1 | 6 GB / 8 GB | 16 GB | SDXL, Danbooru + e621 tags |
   Chips: **Fits your PC** (green), **Low VRAM · slower** (amber), **VRAM too low** / **Needs more RAM** /
   **Not enough disk** / **GPU not supported** (red). The third line shows each part separately, e.g.
   `VRAM 8/12 GB: tight (offload) · RAM 32/16 GB: OK · Disk 226 GB: OK · CPU 12T: OK`.
   The *Download* button is disabled when the free disk space cannot hold the model (the text line shows
   the reason). The model dropdown in the composer appends the same short fit hint, and the
-  **Model & System** popup lists all three models with their chips under **MODEL FIT — THIS PC**.
+  **Model & System** popup lists all four models with their chips under **MODEL FIT — THIS PC**.
 - **RUNTIME** — one click downloads the official ComfyUI portable Nvidia build (`Comfy-Org/ComfyUI`
   latest release, ≈2 GB), extracts it with the bundled 7zr, installs the `ComfyUI-GGUF` custom node
   (needed by Z-Image-Turbo) and runs `pip install diffusers accelerate gguf sentencepiece protobuf`
@@ -64,6 +66,7 @@ green dot = update available) or let the app open the popup automatically on fir
   | Z-Image-Turbo 6B | `unsloth/Z-Image-Turbo-GGUF` (Q4_K_M) + `Comfy-Org/Z-Image-Turbo` (qwen_3_4b fp8 text encoder, ae VAE) | 9.8 GB |
   | Illustrious XL v17 | `LyliaEngine/waiIllustriousSDXL_v170` | 6.9 GB |
   | Sana-Sprint 0.6B | `Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers` (14 files) | 7.8 GB |
+  | NoobAI-XL v1.1 | `Laxhar/noobai-XL-1.1` (SDXL checkpoint, NSFW-capable anime / cartoon) | 7.1 GB |
   Downloads stream into `*.part` files with HTTP-Range resume and retries, verify the exact byte
   size, then move into `models\`. Removing a model deletes its files (freeing the space) and the
   model disappears from the model menu and from the phone's list.
@@ -83,10 +86,16 @@ Android app shows exactly the models this PC can run.
 - Borderless custom title bar, sidebar with workspaces + saved conversations, tabs, command palette (Ctrl+K),
   settings popup, light/dark themes, full English + العربية (RTL, IBM Plex Sans Arabic).
 - Models: **Z-Image-Turbo 6B** (ComfyUI GGUF, 8 steps), **Illustrious XL v17** (ComfyUI SDXL, 28 steps,
-  anime tags), **Sana-Sprint 0.6B** (diffusers worker `sana_sprint_server.py`, 2 steps, 1024 px).
+  anime tags), **Sana-Sprint 0.6B** (diffusers worker `sana_sprint_server.py`, 2 steps, 1024 px) and
+  **NoobAI-XL v1.1** (SDXL checkpoint, Euler, CFG 5, 30 steps, CLIP layer −2;
+  full Danbooru + e621 knowledge — anime, cartoon, furry and NSFW-capable, with the strongest prompt
+  understanding of the four). For NoobAI the app prepends the recommended quality tags
+  (`masterpiece, best quality, newest, absurdres, highres`) unless your prompt already contains quality
+  tags, and uses a quality / censorship negative prompt (censored, mosaic, bar censor, bad hands, text…)
+  instead of the model's official SFW negative so anime + cartoon + NSFW content is not suppressed.
   Models that are not installed are marked *“not installed — open Runtimes & Models”*.
 - **Library** (`Pictures\Library`): justified gallery with a toolbar — **model filter chips with counts**
-  (All / Z-Image / Illustrious / Sana), **prompt search** (with clear button), **newest/oldest sort** —
+  (All / Z-Image / Illustrious / Sana / NoobAI), **prompt search** (with clear button), **newest/oldest sort** —
   and a live “showing X of Y” subtitle. Viewer: keyboard ←/→ follows the filtered order (skipping locked
   NSFW items), counter, copy prompt, reveal in Explorer, share, NSFW toggle, full metadata line with the
   creation date and a **Delete** pill (first click arms *Confirm delete?*, second click moves the PNG and
@@ -96,7 +105,7 @@ Android app shows exactly the models this PC can run.
   until unlocked for the session (re-lock button). State is stored in the sidecar JSON.
 - **Model & System popup** (click the VRAM meter): CPU / GPU / RAM / VRAM / disk bars, hardware identity
   line (CPU model / cores / threads, RAM, app-disk free space), current model, ComfyUI status,
-  **Model fit — this PC** (all three models vs your VRAM/RAM/disk), model log.
+  **Model fit — this PC** (all four models vs your VRAM/RAM/disk), model log.
 - **Power card** (click the online pill): stop the servers & free GPU VRAM (ComfyUI + SANA worker + LAN
   server) or shut down Windows. The phone gets a clear “servers are stopped” message.
 - **Android link**: LAN server on `:8765` (access code protected), UDP discovery on `:45678`.
@@ -136,7 +145,7 @@ Copy-Item target\release\OpenStudio.exe ..\..\dist\OpenStudio.exe -Force
 # 3) installer / uninstaller
 cd ..\installer
 cargo build --release
-# -> target\release\OpenStudio-Setup.exe  (copy as dist\OpenStudio-Setup-1.3.0.exe for a release)
+# -> target\release\OpenStudio-Setup.exe  (copy as dist\OpenStudio-Setup-1.4.0.exe for a release)
 ```
 
 Build-time assets: `studio/assets/` (fonts, Lucide icon font, model icons, app icon) and

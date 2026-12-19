@@ -1,7 +1,7 @@
 ﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! OPEN STUDIO — 100% Rust local image studio (egui/eframe), OpenCode-inspired UI:
 //! sidebar with workspaces + sessions, browser-style tabs, command palette (Ctrl+K), settings, toasts, animations.
-//! Models: Z-Image-Turbo 6B (GGUF), waiIllustriousSDXL v17 (SDXL anime) and Sana-Sprint 0.6B (diffusers worker).
+//! Models: Z-Image-Turbo 6B (GGUF), waiIllustriousSDXL v17 (SDXL anime), Sana-Sprint 0.6B (diffusers worker) and NoobAI-XL v1.1 (SDXL anime, NSFW-capable, Danbooru + e621 tags).
 
 use eframe::egui;
 use egui::{Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Rect, RichText, Stroke, Vec2};
@@ -24,7 +24,7 @@ include!("prompt_algo.rs");
 // ------------------------------------------------------------------ constants
 const COMFY_URL: &str = "http://127.0.0.1:8188";
 /// Version shown in the UI, sent to the phone and compared with the latest GitHub release.
-const APP_VERSION: &str = "1.3.0";
+const APP_VERSION: &str = "1.4.0";
 const APP_AUTHOR: &str = "mdc385 (Xoventic)";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 
@@ -171,6 +171,10 @@ fn power_action(mode: u8) {
 
 
 const ILLUS_NEG: &str = "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, low score, bad score, average score, signature, watermark, username, blurry, jpeg artifacts, multiple views";
+// NoobAI-XL 1.1: quality prefix + quality/censor negative (the model's official negative excludes
+// NSFW/furry tags, so this one only removes artifacts/censorship to keep anime + cartoon + NSFW free).
+const NOOB_PREFIX: &str = "masterpiece, best quality, newest, absurdres, highres, ";
+const NOOB_NEG: &str = "worst quality, old, early, low quality, lowres, signature, username, logo, bad hands, mutated hands, ambiguous form, extra digits, fewer digits, extra limbs, missing limbs, watermark, text, error, cropped, jpeg artifacts, overly saturated, censored, mosaic censoring, bar censor";
 const SIZES: [(&str, (u32, u32)); 3] = [("1:1", (1024, 1024)), ("16:9", (1344, 768)), ("9:16", (768, 1344))];
 
 
@@ -636,11 +640,13 @@ fn paint_icon(p: &egui::Painter, center: egui::Pos2, glyph: &str, size: f32, col
 const MODEL_ICON_Z: &[u8] = include_bytes!("../assets/models_icons/z-image-turbo-icon.png");
 const MODEL_ICON_ILL: &[u8] = include_bytes!("../assets/models_icons/illustrious-xl-icon.png");
 const MODEL_ICON_SANA: &[u8] = include_bytes!("../assets/models_icons/sana-sprint-icon.png");
+const MODEL_ICON_NOOB: &[u8] = include_bytes!("../assets/models_icons/noobai-xl-icon.png");
 fn model_icon_tex(ctx: &egui::Context, m: ModelKind) -> egui::TextureHandle {
     let idx = match m {
         ModelKind::ZImage => 0,
         ModelKind::Illustrious => 1,
         ModelKind::SanaSprint => 2,
+        ModelKind::NoobAI => 3,
     };
     let id = egui::Id::new(("model_icon_tex", idx));
     if let Some(t) = ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(id)) {
@@ -649,7 +655,8 @@ fn model_icon_tex(ctx: &egui::Context, m: ModelKind) -> egui::TextureHandle {
     let bytes: &[u8] = match idx {
         0 => MODEL_ICON_Z,
         1 => MODEL_ICON_ILL,
-        _ => MODEL_ICON_SANA,
+        2 => MODEL_ICON_SANA,
+        _ => MODEL_ICON_NOOB,
     };
     let img = image::load_from_memory(bytes).expect("model icon");
     let rgba = img.to_rgba8();
@@ -681,6 +688,7 @@ enum ModelKind {
     ZImage,
     Illustrious,
     SanaSprint,
+    NoobAI,
 }
 
 impl ModelKind {
@@ -689,6 +697,7 @@ impl ModelKind {
             ModelKind::ZImage => "z-image-turbo",
             ModelKind::Illustrious => "illustrious-xl-v17",
             ModelKind::SanaSprint => "sana-sprint",
+            ModelKind::NoobAI => "noobai-xl-v11",
         }
     }
     fn title(self) -> &'static str {
@@ -696,6 +705,7 @@ impl ModelKind {
             ModelKind::ZImage => "Z-IMAGE-TURBO",
             ModelKind::Illustrious => "ILLUSTRIOUS XL · V17",
             ModelKind::SanaSprint => "SANA-SPRINT · 0.6B",
+            ModelKind::NoobAI => "NOOBAI-XL · V1.1",
         }
     }
     fn blurb(self) -> &'static str {
@@ -703,6 +713,7 @@ impl ModelKind {
             ModelKind::ZImage => "Alibaba Tongyi · 6B single-stream DiT · 8 steps · fast, painterly, ink, manga, poster art",
             ModelKind::Illustrious => "WAI Illustrious SDXL merge · 28 steps · anime / illustration, danbooru tags, expressive line",
             ModelKind::SanaSprint => "NVIDIA Sana · 0.6B linear DiT · 1-4 steps · ultra-fast 1024px · Gemma-2 text encoder",
+            ModelKind::NoobAI => "NoobAI-XL 1.1 · SDXL anime · 30 steps · full Danbooru + e621 tags · top anime / NSFW / cartoon detail & prompt understanding",
         }
     }
     fn badge(self) -> &'static str {
@@ -710,6 +721,7 @@ impl ModelKind {
             ModelKind::ZImage => "FAST · 8 STEPS",
             ModelKind::Illustrious => "ANIME · DETAIL",
             ModelKind::SanaSprint => "ULTRA FAST · 2 STEPS",
+            ModelKind::NoobAI => "ANIME · NSFW+ · TAGS",
         }
     }
     fn short(self) -> &'static str {
@@ -717,6 +729,7 @@ impl ModelKind {
             ModelKind::ZImage => "Z-Image-Turbo 6B",
             ModelKind::Illustrious => "Illustrious XL v17",
             ModelKind::SanaSprint => "Sana-Sprint 0.6B",
+            ModelKind::NoobAI => "NoobAI-XL v1.1",
         }
     }
 }
@@ -936,6 +949,7 @@ struct StudioApp {
     est_z: f32,
     est_i: f32,
     est_s: f32,
+    est_n: f32,
 }
 
 impl StudioApp {
@@ -1039,6 +1053,7 @@ impl StudioApp {
             est_z: 42.0,
             est_i: 95.0,
             est_s: 8.0,
+            est_n: 55.0,
         };
         // SVG logo rasterized to PNG -> texture (also used as the window icon)
         if let Ok(img) = image::load_from_memory(include_bytes!("../assets/app_icon_512.png")) {
@@ -1218,6 +1233,7 @@ impl StudioApp {
             ModelKind::ZImage => self.est_z,
             ModelKind::Illustrious => self.est_i,
             ModelKind::SanaSprint => self.est_s,
+            ModelKind::NoobAI => self.est_n,
         }
     }
 
@@ -1312,6 +1328,7 @@ impl StudioApp {
                                 ModelKind::ZImage => self.est_z = self.est_z * 0.4 + secs * 0.6,
                                 ModelKind::Illustrious => self.est_i = self.est_i * 0.4 + secs * 0.6,
                                 ModelKind::SanaSprint => self.est_s = self.est_s * 0.4 + secs * 0.6,
+                                ModelKind::NoobAI => self.est_n = self.est_n * 0.4 + secs * 0.6,
                             }
                         }
                     }
@@ -2440,6 +2457,7 @@ fn model_card(ui: &mut egui::Ui, m: ModelKind, selected: bool, w: f32, h: f32, t
             ModelKind::ZImage => "سريع · 8 خطوات",
             ModelKind::Illustrious => "أنمي · تفاصيل",
             ModelKind::SanaSprint => "فائق السرعة · خطوتان",
+            ModelKind::NoobAI => "أنمي · NSFW+ · 30 خطوة",
         }
     } else {
         m.badge()
@@ -2459,6 +2477,7 @@ fn model_card(ui: &mut egui::Ui, m: ModelKind, selected: bool, w: f32, h: f32, t
             ModelKind::ZImage => "Alibaba Tongyi · 6B DiT · 8 خطوات · سريع، حبر، مانغا، بوستر".to_string(),
             ModelKind::Illustrious => "دمج WAI Illustrious SDXL · 28 خطوة · أنمي ورسم توضيحي، وسوم دانبورو".to_string(),
             ModelKind::SanaSprint => "NVIDIA Sana · 0.6B · 1-4 خطوات · سرعة فائقة 1024px · Gemma-2".to_string(),
+            ModelKind::NoobAI => "NoobAI-XL 1.1 · SDXL · 30 خطوة · وسوم Danbooru وe621 · أنمي وكرتون وNSFW بتفاصيل وفهم أفضل للوصف".to_string(),
         }
     } else {
         m.blurb().to_string()
@@ -3279,7 +3298,7 @@ fn draw_composer(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Actio
     // ---- dropdown menus rendered above the composer ----
     let ctx = ui.ctx().clone();
     if app.menu == 1 {
-        let present = [model_present(ModelKind::ZImage), model_present(ModelKind::Illustrious), model_present(ModelKind::SanaSprint)];
+        let present = [model_present(ModelKind::ZImage), model_present(ModelKind::Illustrious), model_present(ModelKind::SanaSprint), model_present(ModelKind::NoobAI)];
         let hint = |kind: ModelKind, ok: bool, en: &'static str, ar: &'static str| -> String {
             if ok {
                 let gs = gpu_stats().lock().map(|g| g.clone()).unwrap_or_default();
@@ -3303,6 +3322,7 @@ fn draw_composer(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Actio
             MenuOpt { label: "Z-Image-Turbo 6B".into(), hint: hint(ModelKind::ZImage, present[0], "fast · 8 steps", "سريع · 8 خطوات"), selected: app.model == ModelKind::ZImage, action: Action::SelectModel(ModelKind::ZImage), model: Some(ModelKind::ZImage) },
             MenuOpt { label: "Illustrious XL v17".into(), hint: hint(ModelKind::Illustrious, present[1], "anime · 28 steps", "أنمي · 28 خطوة"), selected: app.model == ModelKind::Illustrious, action: Action::SelectModel(ModelKind::Illustrious), model: Some(ModelKind::Illustrious) },
             MenuOpt { label: "Sana-Sprint 0.6B".into(), hint: hint(ModelKind::SanaSprint, present[2], "ultra fast · 2 steps", "فائق السرعة · خطوتان"), selected: app.model == ModelKind::SanaSprint, action: Action::SelectModel(ModelKind::SanaSprint), model: Some(ModelKind::SanaSprint) },
+            MenuOpt { label: "NoobAI-XL v1.1".into(), hint: hint(ModelKind::NoobAI, present[3], "NSFW anime · 30 steps", "أنمي NSFW · 30 خطوة"), selected: app.model == ModelKind::NoobAI, action: Action::SelectModel(ModelKind::NoobAI), model: Some(ModelKind::NoobAI) },
         ];
         draw_menu(app, &ctx, "menu_model", app.menu_anchor, 430.0, opts, actions);
     }
@@ -3328,6 +3348,7 @@ fn command_list() -> Vec<(Cmd, String, &'static str)> {
         (Cmd::SetModel(ModelKind::ZImage), T(tr("Model: Z-Image-Turbo 6B  ·  fast", "النموذج: Z-Image-Turbo 6B  ·  سريع")), ""),
         (Cmd::SetModel(ModelKind::Illustrious), T(tr("Model: Illustrious XL v17  ·  anime", "النموذج: Illustrious XL v17  ·  أنمي")), ""),
         (Cmd::SetModel(ModelKind::SanaSprint), T(tr("Model: Sana-Sprint 0.6B  ·  ultra fast", "النموذج: Sana-Sprint 0.6B  ·  فائق السرعة")), ""),
+        (Cmd::SetModel(ModelKind::NoobAI), T(tr("Model: NoobAI-XL v1.1  ·  anime NSFW + tags", "النموذج: NoobAI-XL v1.1  ·  أنمي NSFW + وسوم")), ""),
         (Cmd::SetSize(0), T(tr("Size: 1:1  ·  1024×1024", "المقاس: 1:1  ·  1024×1024")), ""),
         (Cmd::SetSize(1), T(tr("Size: 16:9  ·  1344×768", "المقاس: 16:9  ·  1344×768")), ""),
         (Cmd::SetSize(2), T(tr("Size: 9:16  ·  768×1344", "المقاس: 9:16  ·  768×1344")), ""),
@@ -3606,7 +3627,7 @@ fn draw_settings(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<Act
                     ui.add_space(2.0);
                     setting_row(ui, tr("Default model", "النموذج الافتراضي"), 380.0, |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        for (mk, lbl) in [(ModelKind::Illustrious, "Illustrious XL v17"), (ModelKind::ZImage, "Z-Image-Turbo 6B"), (ModelKind::SanaSprint, "Sana-Sprint 0.6B")] {
+                        for (mk, lbl) in [(ModelKind::Illustrious, "Illustrious"), (ModelKind::ZImage, "Z-Image"), (ModelKind::SanaSprint, "Sana-Sprint"), (ModelKind::NoobAI, "NoobAI-XL")] {
                             let sel = app.model == mk;
                             if ui.selectable_label(sel, RichText::new(lbl).font(FontId::new(12.0, FontFamily::Monospace)).color(if sel { c_accent() } else { c_muted() })).clicked() {
                                 actions.push(Action::SelectModel(mk));
@@ -3706,7 +3727,9 @@ fn draw_settings(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<Act
                     ui.add_space(8.0);
                     setting_section(ui, tr("ABOUT", "حول"));
                     ui.add_space(2.0);
-                    let about = tr("OpenStudio v1.2.0 - 100% Rust (egui / eframe) - Created by mdc385 (Xoventic). Models: Z-Image-Turbo 6B, Illustrious XL v17 and Sana-Sprint 0.6B (download them in Runtimes & Models). Local LAN server on port 8765 for the Android app. Free to use with credit - see LICENSE.", "OpenStudio v1.2.0 - Rust بالكامل (egui / eframe) - إنشاء mdc385 (Xoventic). النماذج: Z-Image-Turbo 6B و Illustrious XL v17 و Sana-Sprint 0.6B (تُنزَّل من قسم Runtimes & Models). خادم محلي على المنفذ 8765 لتطبيق الأندرويد. الاستخدام مجاني مع ذكر المصنّف - راجع LICENSE.");
+                    let about_en = format!("OpenStudio v{APP_VERSION} - 100% Rust (egui / eframe) - Created by mdc385 (Xoventic). Models: Z-Image-Turbo 6B, Illustrious XL v17, Sana-Sprint 0.6B and NoobAI-XL v1.1 (download them in Runtimes & Models). Local LAN server on port 8765 for the Android app. Free to use with credit - see LICENSE.");
+                    let about_ar = format!("OpenStudio v{APP_VERSION} - Rust بالكامل (egui / eframe) - من تطوير mdc385 (Xoventic). النماذج: Z-Image-Turbo 6B و Illustrious XL v17 و Sana-Sprint 0.6B و NoobAI-XL v1.1 (نزّلها من البرامج والنماذج). خادم شبكة محلية على المنفذ 8765 لتطبيق الأندرويد. مجاني للاستخدام مع ذكر المصدر - راجع LICENSE.");
+                    let about = if is_ar() { about_ar } else { about_en };
                     let lines = word_wrap_lines(ui, &about, desc_font.clone(), wrap_w - 8.0);
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(wrap_w, lines.len() as f32 * 17.0 + 4.0), egui::Sense::hover());
                     let p = ui.painter();
@@ -4529,6 +4552,7 @@ fn lib_matches(it: &LibItem, filter: u8, q: &str) -> bool {
                 1 => key == ModelKind::ZImage.key(),
                 2 => key == ModelKind::Illustrious.key(),
                 3 => key == ModelKind::SanaSprint.key(),
+                4 => key == ModelKind::NoobAI.key(),
                 _ => true,
             }
         } else {
@@ -4537,6 +4561,7 @@ fn lib_matches(it: &LibItem, filter: u8, q: &str) -> bool {
                 1 => short.contains("Z-Image"),
                 2 => short.contains("Illustrious"),
                 3 => short.contains("Sana"),
+                4 => short.contains("NoobAI"),
                 _ => true,
             }
         };
@@ -4612,13 +4637,13 @@ fn draw_library(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
 
     // ---- filter / sort / search state ----
     let total = app.lib_files.len();
-    let mut counts = [0usize; 3];
+    let mut counts = [0usize; 4];
     for it in &app.lib_files {
         let key = it.meta.as_ref().map(|m| m.model_key.as_str()).unwrap_or("");
         let short = it.meta.as_ref().map(|m| m.model.as_str()).unwrap_or("");
-        let keys = [ModelKind::ZImage.key(), ModelKind::Illustrious.key(), ModelKind::SanaSprint.key()];
-        let names = ["Z-Image", "Illustrious", "Sana"];
-        for i in 0..3 {
+        let keys = [ModelKind::ZImage.key(), ModelKind::Illustrious.key(), ModelKind::SanaSprint.key(), ModelKind::NoobAI.key()];
+        let names = ["Z-Image", "Illustrious", "Sana", "NoobAI"];
+        for i in 0..4 {
             if key == keys[i] || (key.is_empty() && short.contains(names[i])) {
                 counts[i] += 1;
             }
@@ -4715,7 +4740,7 @@ fn draw_library(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
     let cy = toolbar.center().y;
     let chip_font = FontId::new(11.0, FontFamily::Name(Arc::from("sans-medium")));
     let mut chips: Vec<(u8, String)> = vec![(0, format!("{} {}", tr("All", "الكل"), total))];
-    for (i, nm) in ["Z-Image", "Illustrious", "Sana"].iter().enumerate() {
+    for (i, nm) in ["Z-Image", "Illustrious", "Sana", "NoobAI"].iter().enumerate() {
         if counts[i] > 0 {
             chips.push(((i + 1) as u8, format!("{nm} {}", counts[i])));
         }
@@ -5918,6 +5943,7 @@ fn load_saved_sessions(app: &mut StudioApp, ctx: &egui::Context) {
                     let model = match it.get("model").and_then(|x| x.as_str()).unwrap_or("z-image-turbo") {
                         "illustrious-xl-v17" => ModelKind::Illustrious,
                         "sana-sprint" => ModelKind::SanaSprint,
+                        "noobai-xl-v11" => ModelKind::NoobAI,
                         _ => ModelKind::ZImage,
                     };
                     let st = it.get("state").and_then(|x| x.as_str()).unwrap_or("stopped");
@@ -6586,11 +6612,13 @@ impl FitInfo {
 ///   Z-Image-Turbo 6B : ~9.2 GB weights (DiT + Qwen3-4B encoder) → 8 GB min (offload), 12 GB rec, 16 GB RAM
 ///   Illustrious XL   : 6.5 GB SDXL checkpoint               → 6 GB min, 8 GB rec, 16 GB RAM
 ///   Sana-Sprint 0.6B : 0.6B DiT + Gemma-2 encoder           → 6 GB min, 8 GB rec, 16 GB RAM
+///   NoobAI-XL v1.1   : 6.5 GB SDXL checkpoint              → 6 GB min, 8 GB rec, 16 GB RAM
 fn fit_model(kind: ModelKind, gs: &GpuStats) -> FitInfo {
     let (vmin, vrec, rmin): (f32, f32, f32) = match kind {
         ModelKind::ZImage => (8.0, 12.0, 16.0),
         ModelKind::Illustrious => (6.0, 8.0, 16.0),
         ModelKind::SanaSprint => (6.0, 8.0, 16.0),
+        ModelKind::NoobAI => (6.0, 8.0, 16.0),
     };
     let cuda = gs.ok && gs.total_mb > 0;
     let have_vram = gs.total_mb as f32 / 1024.0;
@@ -6774,12 +6802,14 @@ fn model_idx(kind: ModelKind) -> usize {
         ModelKind::ZImage => 0,
         ModelKind::Illustrious => 1,
         ModelKind::SanaSprint => 2,
+        ModelKind::NoobAI => 3,
     }
 }
 fn model_from_idx(i: usize) -> ModelKind {
     match i {
         1 => ModelKind::Illustrious,
         2 => ModelKind::SanaSprint,
+        3 => ModelKind::NoobAI,
         _ => ModelKind::ZImage,
     }
 }
@@ -6813,6 +6843,10 @@ fn model_specs(kind: ModelKind) -> Vec<ModelFileSpec> {
             ModelFileSpec { url: "https://huggingface.co/Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers/resolve/main/vae/config.json", rel: "sana-sprint-0.6b/vae/config.json", size: 1_280 },
             ModelFileSpec { url: "https://huggingface.co/Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers/resolve/main/vae/diffusion_pytorch_model.safetensors", rel: "sana-sprint-0.6b/vae/diffusion_pytorch_model.safetensors", size: 1_249_044_836 },
         ],
+        // NoobAI-XL 1.1: full Danbooru + e621 trained SDXL checkpoint, NSFW-capable anime / cartoon / furry
+        ModelKind::NoobAI => vec![
+            ModelFileSpec { url: "https://huggingface.co/Laxhar/noobai-XL-1.1/resolve/main/NoobAI-XL-v1.1.safetensors", rel: "checkpoints/NoobAI-XL-v1.1.safetensors", size: 7_105_349_958 },
+        ],
     }
 }
 fn model_bytes(kind: ModelKind) -> u64 {
@@ -6822,13 +6856,13 @@ fn model_present(kind: ModelKind) -> bool {
     model_specs(kind).iter().all(|sp| std::fs::metadata(model_file_path(sp.rel)).map(|m| m.len() == sp.size).unwrap_or(false))
 }
 fn installed_model_keys() -> Vec<&'static str> {
-    [ModelKind::ZImage, ModelKind::Illustrious, ModelKind::SanaSprint].iter().filter(|m| model_present(**m)).map(|m| m.key()).collect()
+    [ModelKind::ZImage, ModelKind::Illustrious, ModelKind::SanaSprint, ModelKind::NoobAI].iter().filter(|m| model_present(**m)).map(|m| m.key()).collect()
 }
 fn installed_count() -> usize {
-    [ModelKind::ZImage, ModelKind::Illustrious, ModelKind::SanaSprint].iter().filter(|m| model_present(**m)).count()
+    [ModelKind::ZImage, ModelKind::Illustrious, ModelKind::SanaSprint, ModelKind::NoobAI].iter().filter(|m| model_present(**m)).count()
 }
 fn first_installed_model() -> Option<ModelKind> {
-    [ModelKind::ZImage, ModelKind::Illustrious, ModelKind::SanaSprint].into_iter().find(|m| model_present(*m))
+    [ModelKind::ZImage, ModelKind::Illustrious, ModelKind::SanaSprint, ModelKind::NoobAI].into_iter().find(|m| model_present(*m))
 }
 fn runtime_present() -> bool {
     python_exe().is_file()
@@ -6881,7 +6915,7 @@ struct UpdateInfo {
 #[derive(Clone, Default)]
 struct MgrState {
     runtime: TaskProg,
-    models: [TaskProg; 3],
+    models: [TaskProg; 4],
     update: TaskProg,
     checking: bool,
     checked: bool,
@@ -7508,11 +7542,11 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
         .rect_filled(screen, CornerRadius::same(0), Color32::from_black_alpha((178.0 * k) as u8));
     let snap = mgr().lock().map(|s| s.clone()).unwrap_or_default();
     let gs = gpu_stats().lock().map(|g| g.clone()).unwrap_or_default();
-    let fits: [FitInfo; 3] = [fit_model(ModelKind::ZImage, &gs), fit_model(ModelKind::Illustrious, &gs), fit_model(ModelKind::SanaSprint, &gs)];
+    let fits: [FitInfo; 4] = [fit_model(ModelKind::ZImage, &gs), fit_model(ModelKind::Illustrious, &gs), fit_model(ModelKind::SanaSprint, &gs), fit_model(ModelKind::NoobAI, &gs)];
     let has_cuda = gs.ok && gs.total_mb > 0;
     let detecting = gs.cpu_name.is_empty() && gs.ram_total_gb <= 0.0 && !gs.ok;
     let card_w = 700.0_f32.min(screen.width() - 24.0);
-    let card_h = 636.0_f32.min(screen.height() - 12.0);
+    let card_h = 656.0_f32.min(screen.height() - 12.0);
     let card_pos = egui::pos2(screen.center().x - card_w * 0.5, screen.center().y - card_h * 0.5);
     let mut close = false;
     let mut do_check = false;
@@ -7616,13 +7650,13 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
         };
 
         // ---------- header ----------
-        let mut y = card.top() + 12.0;
-        p.text(egui::pos2(x0, y + 16.0), al, T(tr("Runtimes & Models", "البرامج والنماذج")), FontId::new(20.0, FontFamily::Name(Arc::from("sans-medium"))), c_text());
-        let close_rect = Rect::from_min_size(egui::pos2(trail(28.0), y + 2.0), Vec2::splat(28.0));
+        let mut y = card.top() + 10.0;
+        p.text(egui::pos2(x0, y + 15.0), al, T(tr("Runtimes & Models", "البرامج والنماذج")), FontId::new(20.0, FontFamily::Name(Arc::from("sans-medium"))), c_text());
+        let close_rect = Rect::from_min_size(egui::pos2(trail(28.0), y + 1.0), Vec2::splat(28.0));
         if btn(ui, "close", close_rect, "", Some(IC_X), false, true, false) {
             close = true;
         }
-        y += 32.0;
+        y += 30.0;
         p.text(
             egui::pos2(x0, y + 8.0),
             al,
@@ -7630,10 +7664,10 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
             f_mono.clone(),
             c_dim(),
         );
-        y += 18.0;
+        y += 16.0;
 
         // ---------- THIS PC (hardware the models will run on) ----------
-        let hrow = Rect::from_min_size(egui::pos2(left, y), Vec2::new(iw, 56.0));
+        let hrow = Rect::from_min_size(egui::pos2(left, y), Vec2::new(iw, 50.0));
         p.rect_filled(hrow, CornerRadius::same(12), rgb(20, 22, 26));
         p.rect_stroke(hrow, CornerRadius::same(12), Stroke::new(1.0, c_border()), egui::StrokeKind::Inside);
         let (hchip_txt, hchip_col) = if detecting {
@@ -7644,7 +7678,7 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
             (T(tr("GPU not supported", "كرت الشاشة غير مدعوم")), c_red())
         };
         let hcw = ui.fonts_mut(|f| f.layout_no_wrap(hchip_txt.clone(), f_chip.clone(), hchip_col).size().x) + 28.0;
-        let hcrect = Rect::from_min_size(egui::pos2(trail(hcw + 10.0), hrow.top() + 7.0), Vec2::new(hcw, 22.0));
+        let hcrect = Rect::from_min_size(egui::pos2(trail(hcw + 10.0), hrow.top() + 5.0), Vec2::new(hcw, 22.0));
         chip_pill(hcrect, &hchip_txt, hchip_col);
         let hclip = if rtl {
             Rect::from_min_max(egui::pos2(hrow.left() + 12.0, hrow.top()), egui::pos2(hrow.right() - 12.0, hrow.bottom()))
@@ -7652,8 +7686,8 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
             Rect::from_min_max(egui::pos2(hrow.left() + 12.0, hrow.top()), egui::pos2(hcrect.left() - 8.0, hrow.bottom()))
         };
         let hp = p.with_clip_rect(hclip);
-        let hcy1 = hrow.top() + 19.0;
-        let hcy2 = hrow.top() + 40.0;
+        let hcy1 = hrow.top() + 16.0;
+        let hcy2 = hrow.top() + 36.0;
         let dot_c = if has_cuda { c_green() } else if detecting { c_muted() } else { c_red() };
         p.circle_filled(egui::pos2(if rtl { hrow.right() - 17.0 } else { hrow.left() + 17.0 }, hcy1), 3.6, dot_c);
         let htx = if rtl { hrow.right() - 28.0 } else { hrow.left() + 28.0 };
@@ -7682,12 +7716,12 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
             g2_parts.push(tr("Reading CPU, RAM and disk…", "جارٍ قراءة المعالج والذاكرة والقرص…").to_string());
         }
         hp.text(egui::pos2(htx, hcy2), al, T(&g2_parts.join("  ·  ")), f_mono.clone(), c_muted());
-        y += 56.0 + 10.0;
+        y += 50.0 + 8.0;
 
         // ---------- RUNTIME ----------
         p.text(egui::pos2(x0, y + 8.0), al, T(tr("RUNTIME", "البرامج المطلوبة")), f_label.clone(), c_muted());
-        y += 18.0;
-        let rrow = Rect::from_min_size(egui::pos2(left, y), Vec2::new(iw, 62.0));
+        y += 16.0;
+        let rrow = Rect::from_min_size(egui::pos2(left, y), Vec2::new(iw, 56.0));
         p.rect_filled(rrow, CornerRadius::same(12), rgb(22, 24, 28));
         p.rect_stroke(rrow, CornerRadius::same(12), Stroke::new(1.0, c_border()), egui::StrokeKind::Inside);
         let rt = &snap.runtime;
@@ -7714,18 +7748,18 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
         let rdot_x = if rtl { rrow.right() - 18.0 } else { rrow.left() + 18.0 };
         let rtx = if rtl { rrow.right() - 30.0 } else { rrow.left() + 30.0 };
         if rt.active {
-            p.circle_filled(egui::pos2(rdot_x, rrow.top() + 17.0), 4.0, rdot);
-            p.text(egui::pos2(rtx, rrow.top() + 17.0), al, rtitle, f_title.clone(), c_text());
-            let rclip = Rect::from_min_max(egui::pos2(rrow.left() + 14.0, rrow.top()), egui::pos2(rrow.right() - 14.0, rrow.top() + 40.0));
-            p.with_clip_rect(rclip).text(egui::pos2(rtx, rrow.top() + 34.0), al, rsub, f_mono.clone(), rsub_col);
-            let brect = Rect::from_min_max(egui::pos2(rrow.left() + 14.0, rrow.top() + 42.0), egui::pos2(rrow.right() - 14.0, rrow.top() + 48.0));
+            p.circle_filled(egui::pos2(rdot_x, rrow.top() + 15.0), 4.0, rdot);
+            p.text(egui::pos2(rtx, rrow.top() + 15.0), al, rtitle, f_title.clone(), c_text());
+            let rclip = Rect::from_min_max(egui::pos2(rrow.left() + 14.0, rrow.top()), egui::pos2(rrow.right() - 14.0, rrow.top() + 34.0));
+            p.with_clip_rect(rclip).text(egui::pos2(rtx, rrow.top() + 29.0), al, rsub, f_mono.clone(), rsub_col);
+            let brect = Rect::from_min_max(egui::pos2(rrow.left() + 14.0, rrow.top() + 36.0), egui::pos2(rrow.right() - 14.0, rrow.top() + 41.0));
             bar(brect, rt.frac());
             let nums = if rt.total > 0 {
                 format!("{} / {}  ·  {:.0}%", fmt_mb(rt.done), fmt_mb(rt.total), rt.frac() * 100.0)
             } else {
                 tr("working…", "جارٍ العمل…").to_string()
             };
-            p.text(egui::pos2(if rtl { brect.right() } else { brect.left() }, rrow.top() + 55.0), al, T(&nums), f_mono_s.clone(), c_dim());
+            p.text(egui::pos2(if rtl { brect.right() } else { brect.left() }, rrow.top() + 48.0), al, T(&nums), f_mono_s.clone(), c_dim());
         } else {
             let (blbl, bid, bglyph, bprimary, baction) = if rt_installed {
                 (tr("Remove", "حذف"), "rt_rm", Some(IC_TRASH), false, 2u8)
@@ -7733,47 +7767,47 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
                 (if rt.err.is_some() { tr("Retry", "إعادة المحاولة") } else { tr("Install", "تثبيت") }, "rt_in", Some(IC_DOWNLOAD), true, 1u8)
             };
             let bw = btn_w(ui, blbl, bglyph);
-            let brect = Rect::from_min_size(egui::pos2(trail(bw + 12.0), rrow.top() + 17.0), Vec2::new(bw, 28.0));
-            p.circle_filled(egui::pos2(rdot_x, rrow.top() + 21.0), 4.0, rdot);
-            p.text(egui::pos2(rtx, rrow.top() + 21.0), al, rtitle, f_title.clone(), c_text());
+            let brect = Rect::from_min_size(egui::pos2(trail(bw + 12.0), rrow.top() + 14.0), Vec2::new(bw, 28.0));
+            p.circle_filled(egui::pos2(rdot_x, rrow.top() + 19.0), 4.0, rdot);
+            p.text(egui::pos2(rtx, rrow.top() + 19.0), al, rtitle, f_title.clone(), c_text());
             let rclip = if rtl {
-                Rect::from_min_max(egui::pos2(brect.right() + 8.0, rrow.top() + 28.0), egui::pos2(rrow.right() - 10.0, rrow.bottom()))
+                Rect::from_min_max(egui::pos2(brect.right() + 8.0, rrow.top() + 26.0), egui::pos2(rrow.right() - 10.0, rrow.bottom()))
             } else {
-                Rect::from_min_max(egui::pos2(rrow.left() + 12.0, rrow.top() + 28.0), egui::pos2(brect.left() - 8.0, rrow.bottom()))
+                Rect::from_min_max(egui::pos2(rrow.left() + 12.0, rrow.top() + 26.0), egui::pos2(brect.left() - 8.0, rrow.bottom()))
             };
-            p.with_clip_rect(rclip).text(egui::pos2(rtx, rrow.top() + 42.0), al, rsub, f_mono.clone(), rsub_col);
+            p.with_clip_rect(rclip).text(egui::pos2(rtx, rrow.top() + 38.0), al, rsub, f_mono.clone(), rsub_col);
             if btn(ui, bid, brect, blbl, bglyph, bprimary, true, baction == 2) {
                 do_runtime = baction;
             }
         }
-        y += 62.0 + 10.0;
+        y += 56.0 + 8.0;
 
         // ---------- MODELS ----------
-        let any_missing = (0..3).any(|i| !model_present(model_from_idx(i)));
+        let any_missing = (0..4).any(|i| !model_present(model_from_idx(i)));
         let any_active = snap.models.iter().any(|m| m.active) || snap.runtime.active || snap.update.active;
-        p.text(egui::pos2(x0, y + 11.0), al, T(tr("MODELS", "النماذج")), f_label.clone(), c_muted());
+        p.text(egui::pos2(x0, y + 10.0), al, T(tr("MODELS", "النماذج")), f_label.clone(), c_muted());
         let all_lbl = tr("Download all", "تنزيل الكل");
         let all_w = btn_w(ui, all_lbl, Some(IC_DOWNLOAD));
-        let all_rect = Rect::from_min_size(egui::pos2(trail(all_w), y), Vec2::new(all_w, 24.0));
+        let all_rect = Rect::from_min_size(egui::pos2(trail(all_w), y), Vec2::new(all_w, 22.0));
         let all_enabled = any_missing && !any_active;
         if btn(ui, "dlall", all_rect, all_lbl, Some(IC_DOWNLOAD), false, all_enabled, false) {
             do_all = true;
         }
-        y += 26.0;
-        for i in 0..3usize {
+        y += 24.0;
+        for i in 0..4usize {
             let kind = model_from_idx(i);
             let mp = &snap.models[i];
             let fit = &fits[i];
             let installed = model_present(kind);
-            let mrow = Rect::from_min_size(egui::pos2(left, y), Vec2::new(iw, 80.0));
+            let mrow = Rect::from_min_size(egui::pos2(left, y), Vec2::new(iw, 76.0));
             p.rect_filled(mrow, CornerRadius::same(12), rgb(22, 24, 28));
             p.rect_stroke(mrow, CornerRadius::same(12), Stroke::new(1.0, c_border()), egui::StrokeKind::Inside);
             let icon_c = egui::pos2(if rtl { mrow.right() - 34.0 } else { mrow.left() + 34.0 }, mrow.center().y);
-            paint_model_icon(ui, icon_c, kind, 32.0);
+            paint_model_icon(ui, icon_c, kind, 30.0);
             let mtx = if rtl { mrow.right() - 64.0 } else { mrow.left() + 64.0 };
-            let title_cy = mrow.top() + 19.0;
-            let meta_cy = mrow.top() + 40.0;
-            let det_cy = mrow.top() + 60.0;
+            let title_cy = mrow.top() + 17.0;
+            let meta_cy = mrow.top() + 36.0;
+            let det_cy = mrow.top() + 56.0;
 
             // right side of line 1: action button + compatibility chip (auto widths, never clipped)
             let act_lbl = if installed { tr("Remove", "حذف") } else { tr("Download", "تنزيل") };
@@ -7794,14 +7828,14 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
             if mp.active {
                 let mclip = Rect::from_min_max(egui::pos2(mrow.left() + 64.0, mrow.top()), egui::pos2(mrow.right() - 12.0, mrow.bottom()));
                 p.with_clip_rect(mclip).text(egui::pos2(mtx, meta_cy), al, T(&mp.stage), f_mono.clone(), c_accent());
-                let prect = Rect::from_min_max(egui::pos2(mrow.left() + 64.0, mrow.top() + 51.0), egui::pos2(mrow.right() - 14.0, mrow.top() + 57.0));
+                let prect = Rect::from_min_max(egui::pos2(mrow.left() + 64.0, mrow.top() + 46.0), egui::pos2(mrow.right() - 14.0, mrow.top() + 52.0));
                 bar(prect, mp.frac());
                 let nums = if mp.total > 0 {
                     format!("{} / {}  ·  {:.0}%", fmt_mb(mp.done), fmt_mb(mp.total), mp.frac() * 100.0)
                 } else {
                     tr("working…", "جارٍ العمل…").to_string()
                 };
-                p.text(egui::pos2(mtx, mrow.top() + 68.0), al, T(&nums), f_mono_s.clone(), c_dim());
+                p.text(egui::pos2(mtx, mrow.top() + 62.0), al, T(&nums), f_mono_s.clone(), c_dim());
             } else {
                 // line 2: size + state, then what the model needs
                 let sz = fmt_mb(model_bytes(kind));
@@ -7866,9 +7900,9 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
                     (format!("CPU {}T: OK", fit.threads), format!("المعالج {} خيوط: جيد", fit.threads), c_green())
                 };
                 let dclip = if rtl {
-                    Rect::from_min_max(egui::pos2(mrow.left() + 10.0, mrow.top() + 46.0), egui::pos2(mtx, mrow.bottom() - 2.0))
+                    Rect::from_min_max(egui::pos2(mrow.left() + 10.0, mrow.top() + 43.0), egui::pos2(mtx, mrow.bottom() - 2.0))
                 } else {
-                    Rect::from_min_max(egui::pos2(mtx, mrow.top() + 46.0), egui::pos2(mrow.right() - 10.0, mrow.bottom() - 2.0))
+                    Rect::from_min_max(egui::pos2(mtx, mrow.top() + 43.0), egui::pos2(mrow.right() - 10.0, mrow.bottom() - 2.0))
                 };
                 let dp = p.with_clip_rect(dclip);
                 if rtl {
@@ -7901,14 +7935,14 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
                     let _ = btn(ui, &format!("dl{i}"), brect, act_lbl, act_glyph, true, false, false);
                 }
             }
-            y += 80.0 + 6.0;
+            y += 76.0 + 4.0;
         }
-        y += 6.0;
+        y += 4.0;
 
         // ---------- UPDATE ----------
         p.text(egui::pos2(x0, y + 8.0), al, T(tr("UPDATE", "التحديثات")), f_label.clone(), c_muted());
-        y += 18.0;
-        let urow = Rect::from_min_size(egui::pos2(left, y), Vec2::new(iw, 58.0));
+        y += 16.0;
+        let urow = Rect::from_min_size(egui::pos2(left, y), Vec2::new(iw, 50.0));
         p.rect_filled(urow, CornerRadius::same(12), rgb(22, 24, 28));
         p.rect_stroke(urow, CornerRadius::same(12), Stroke::new(1.0, c_border()), egui::StrokeKind::Inside);
         let up = &snap.update;
@@ -7929,9 +7963,9 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
             (T(tr("Installed version", "الإصدار المثبّت")), T(&format!("v{APP_VERSION} · {}", tr("updates come from GitHub releases", "التحديثات من إصدارات GitHub"))), c_muted())
         };
         if up.active {
-            p.text(egui::pos2(utx, urow.top() + 20.0), al, ut_title, f_title.clone(), c_text());
-            p.text(egui::pos2(utx, urow.top() + 40.0), al, ut_sub, f_mono.clone(), ut_col);
-            let brect = Rect::from_min_max(egui::pos2(urow.left() + 14.0, urow.top() + 47.0), egui::pos2(urow.right() - 14.0, urow.top() + 52.0));
+            p.text(egui::pos2(utx, urow.top() + 16.0), al, ut_title, f_title.clone(), c_text());
+            p.text(egui::pos2(utx, urow.top() + 33.0), al, ut_sub, f_mono.clone(), ut_col);
+            let brect = Rect::from_min_max(egui::pos2(urow.left() + 14.0, urow.top() + 40.0), egui::pos2(urow.right() - 14.0, urow.top() + 45.0));
             bar(brect, up.frac());
         } else {
             let (btn_lbl, btn_id): (&str, &'static str) = if let Some(u) = &snap.latest {
@@ -7946,15 +7980,15 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
             let is_update = btn_id == "do_update";
             let bglyph = if is_update { Some(IC_DOWNLOAD) } else { Some(IC_REFRESH) };
             let bw = btn_w(ui, btn_lbl, bglyph);
-            let brect = Rect::from_min_size(egui::pos2(trail(bw + 12.0), urow.top() + 15.0), Vec2::new(bw, 28.0));
+            let brect = Rect::from_min_size(egui::pos2(trail(bw + 12.0), urow.top() + 11.0), Vec2::new(bw, 28.0));
             let uclip = if rtl {
                 Rect::from_min_max(egui::pos2(brect.right() + 8.0, urow.top()), egui::pos2(urow.right() - 6.0, urow.bottom()))
             } else {
                 Rect::from_min_max(egui::pos2(urow.left() + 6.0, urow.top()), egui::pos2(brect.left() - 8.0, urow.bottom()))
             };
             let utp = p.with_clip_rect(uclip);
-            utp.text(egui::pos2(utx, urow.top() + 20.0), al, ut_title, f_title.clone(), c_text());
-            utp.text(egui::pos2(utx, urow.top() + 41.0), al, ut_sub, f_mono.clone(), ut_col);
+            utp.text(egui::pos2(utx, urow.top() + 17.0), al, ut_title, f_title.clone(), c_text());
+            utp.text(egui::pos2(utx, urow.top() + 36.0), al, ut_sub, f_mono.clone(), ut_col);
             if is_update {
                 if btn(ui, btn_id, brect, btn_lbl, bglyph, true, true, false) {
                     do_update = true;
@@ -7963,7 +7997,7 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
                 do_check = true;
             }
         }
-        y += 58.0 + 10.0;
+        y += 50.0 + 8.0;
 
         // ---------- footer ----------
         let fy = y.min(card.bottom() - 40.0);
@@ -8207,7 +8241,7 @@ fn draw_gpu_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
                     // ---- model fit: every model vs this PC (VRAM · RAM · disk · CPU) ----
                     setting_section(ui, tr("MODEL FIT — THIS PC", "ملاءمة النماذج — هذا الجهاز"));
                     ui.add_space(2.0);
-                    for kind in [ModelKind::ZImage, ModelKind::Illustrious, ModelKind::SanaSprint] {
+                    for kind in [ModelKind::ZImage, ModelKind::Illustrious, ModelKind::SanaSprint, ModelKind::NoobAI] {
                         let fit = fit_model(kind, &gs);
                         let w = ui.available_width();
                         let (rect, fresp) = ui.allocate_exact_size(Vec2::new(w, 26.0), egui::Sense::hover());
@@ -8256,7 +8290,7 @@ fn draw_gpu_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
                     // ---- model log ----
                     setting_section(ui, tr("MODEL LOG", "سجل النموذج"));
                     ui.add_space(2.0);
-                    let entries: Vec<(u64, String)> = model_log().lock().map(|lg| lg.iter().rev().take(8).cloned().collect()).unwrap_or_default();
+                    let entries: Vec<(u64, String)> = model_log().lock().map(|lg| lg.iter().rev().take(5).cloned().collect()).unwrap_or_default();
                     if entries.is_empty() {
                         ui.label(prop(T(tr("No events yet.", "لا توجد أحداث بعد.")), 12.0, c_dim()));
                     } else {
@@ -8600,6 +8634,7 @@ fn handle_http(stream: TcpStream) {
             let model = match body_json.get("model").and_then(|x| x.as_str()).unwrap_or("z-image-turbo") {
                 m if m.contains("illustrious") => ModelKind::Illustrious,
                 m if m.contains("sana") => ModelKind::SanaSprint,
+                m if m.contains("noob") => ModelKind::NoobAI,
                 _ => ModelKind::ZImage,
             };
             if !model_present(model) {
@@ -8749,6 +8784,28 @@ fn build_graph(p: &GenParams, prefix: &str) -> serde_json::Value {
                 "4": {"class_type": "CLIPTextEncode", "inputs": {"text": ILLUS_NEG, "clip": ["2", 0]}},
                 "5": {"class_type": "EmptyLatentImage", "inputs": {"width": p.width, "height": p.height, "batch_size": 1}},
                 "6": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "seed": p.seed, "steps": 28, "cfg": 6.0, "sampler_name": "euler_ancestral", "scheduler": "normal",
+                                                            "positive": ["3", 0], "negative": ["4", 0], "latent_image": ["5", 0], "denoise": 1.0}},
+                "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["1", 2]}},
+                "8": {"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": prefix}}
+            })
+        }
+        ModelKind::NoobAI => {
+            // NoobAI-XL 1.1: SDXL-lineage checkpoint (epsilon prediction, same pipeline family as Illustrious).
+            // Euler, CFG 5, 30 steps, CLIP layer -2 (NoobAI recommended settings). The user's text is kept;
+            // the recommended quality tags are prepended unless the prompt already carries quality tags.
+            let lp = p.prompt.to_lowercase();
+            let pos = if lp.contains("masterpiece") || lp.contains("best quality") || lp.contains("absurdres") {
+                p.prompt.clone()
+            } else {
+                format!("{NOOB_PREFIX}{}", p.prompt)
+            };
+            json!({
+                "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "NoobAI-XL-v1.1.safetensors"}},
+                "2": {"class_type": "CLIPSetLastLayer", "inputs": {"clip": ["1", 1], "stop_at_clip_layer": -2}},
+                "3": {"class_type": "CLIPTextEncode", "inputs": {"text": pos, "clip": ["2", 0]}},
+                "4": {"class_type": "CLIPTextEncode", "inputs": {"text": NOOB_NEG, "clip": ["2", 0]}},
+                "5": {"class_type": "EmptyLatentImage", "inputs": {"width": p.width, "height": p.height, "batch_size": 1}},
+                "6": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "seed": p.seed, "steps": 30, "cfg": 5.0, "sampler_name": "euler", "scheduler": "normal",
                                                             "positive": ["3", 0], "negative": ["4", 0], "latent_image": ["5", 0], "denoise": 1.0}},
                 "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["1", 2]}},
                 "8": {"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": prefix}}
@@ -8986,6 +9043,7 @@ fn run_generation(p: &GenParams, out_dir: &PathBuf, print: bool, progress: Optio
         ModelKind::ZImage => ("8", "9", "10", 8u32, 4.5_f32),
         ModelKind::Illustrious => ("6", "7", "8", 28u32, 5.5_f32),
         ModelKind::SanaSprint => ("8", "9", "10", 2u32, 1.0_f32),
+        ModelKind::NoobAI => ("6", "7", "8", 30u32, 5.5_f32),
     };
     let mut sample_start: Option<Instant> = None;
     let mut last_stage: &'static str = "";
@@ -9206,6 +9264,7 @@ fn selftest(args: &[String]) {
             "illustrious" => model = ModelKind::Illustrious,
             "zimage" => model = ModelKind::ZImage,
             "sana" | "sana-sprint" => model = ModelKind::SanaSprint,
+            "noobai" | "noobai-xl" | "noobai-xl-v11" => model = ModelKind::NoobAI,
             other => prompt_parts.push(other.to_string()),
         }
     }

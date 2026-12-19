@@ -56,7 +56,7 @@ include!("prompt_algo.rs");
 const PASSCODE: &str = "385i22722939";
 const DEFAULT_PORT: u16 = 8765;
 const DISCOVERY_PORT: u16 = 45678;
-const APP_VERSION: &str = "1.3.0";
+const APP_VERSION: &str = "1.4.0";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 const DEVELOPER: &str = "Xoventic";
 
@@ -79,6 +79,7 @@ const IC_REFRESH: &str = "\u{e145}";
 const IC_ALERT: &str = "\u{e193}";
 const IC_SPARKLES: &str = "\u{e412}";
 const IC_ZAP: &str = "\u{e1b4}";
+const IC_FLAME: &str = "\u{e0d2}";
 const IC_DELETE: &str = "\u{e0ae}";
 const IC_SETTINGS: &str = "\u{e154}";
 const IC_MOON: &str = "\u{e11e}";
@@ -375,11 +376,13 @@ fn paint_icon(p: &egui::Painter, center: Pos2, glyph: &str, size: f32, col: Colo
 const MODEL_ICON_Z: &[u8] = include_bytes!("../assets/models_icons/z-image-turbo-icon.png");
 const MODEL_ICON_ILL: &[u8] = include_bytes!("../assets/models_icons/illustrious-xl-icon.png");
 const MODEL_ICON_SANA: &[u8] = include_bytes!("../assets/models_icons/sana-sprint-icon.png");
+const MODEL_ICON_NOOB: &[u8] = include_bytes!("../assets/models_icons/noobai-xl-icon.png");
 fn model_icon_tex(ctx: &egui::Context, model: usize) -> egui::TextureHandle {
     let idx = match model {
         0 => 0,
         1 => 1,
-        _ => 2,
+        2 => 2,
+        _ => 3,
     };
     let id = egui::Id::new(("model_icon_tex", idx));
     if let Some(t) = ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(id)) {
@@ -388,7 +391,8 @@ fn model_icon_tex(ctx: &egui::Context, model: usize) -> egui::TextureHandle {
     let bytes: &[u8] = match idx {
         0 => MODEL_ICON_Z,
         1 => MODEL_ICON_ILL,
-        _ => MODEL_ICON_SANA,
+        2 => MODEL_ICON_SANA,
+        _ => MODEL_ICON_NOOB,
     };
     let img = image::load_from_memory(bytes).expect("model icon");
     let rgba = img.to_rgba8();
@@ -894,10 +898,11 @@ fn setup_style(ctx: &egui::Context) {
 }
 
 // ------------------------------------------------------------------ models & data
-const MODELS: [(&str, &str, &str, &str, &str, &str); 3] = [
+const MODELS: [(&str, &str, &str, &str, &str, &str); 4] = [
     ("z-image-turbo", "Z-Image-Turbo 6B", "Fast · 8 steps · ink, painterly, manga", "سريع · 8 خطوات · حبر ولوحات وخيال", IC_ZAP, "سريع · 8 خطوات · حبر ومانغا"),
     ("illustrious-xl-v17", "Illustrious XL v17", "Anime · 28 steps · danbooru tags, detail", "أنمي · 28 خطوة · وسوم دانبورو وتفاصيل دقيقة", IC_SPARKLES, "أنمي · 28 خطوة · تفاصيل"),
     ("sana-sprint", "Sana-Sprint 0.6B", "Ultra fast · 2 steps · 1024px", "فائق السرعة · خطوتان · 1024px", IC_ZAP, "فائق السرعة · خطوتان"),
+    ("noobai-xl-v11", "NoobAI-XL v1.1", "Anime · NSFW+ · 30 steps · Danbooru + e621", "أنمي · NSFW+ · 30 خطوة · وسوم Danbooru وe621", IC_FLAME, "أنمي · NSFW+ · 30 خطوة"),
 ];
 const SIZES: [(&str, u32, u32); 3] = [("1:1", 1024, 1024), ("16:9", 1344, 768), ("9:16", 768, 1344)];
 
