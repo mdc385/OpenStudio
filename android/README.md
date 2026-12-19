@@ -1,4 +1,4 @@
-# OpenStudio Mobile for Android — v1.1.0 (100% Rust + tiny JNI bridge)
+# OpenStudio Mobile for Android — v1.2.0 (100% Rust + tiny JNI bridge)
 
 Android client for the **OpenStudio PC** desktop app. Images are generated on the PC's local models
 over Wi‑Fi (LAN only); the phone is the remote front-end and keeps a local library of everything you
@@ -6,10 +6,10 @@ create. Created by **mdc385 (Xoventic)**.
 
 ## Files
 - `OpenStudioMobile/` — Rust crate (`libopenstudio_mobile.so`): app in `src/lib.rs`, Android JNI bridge in
-  `src/abridge_android.rs` + `android/java/com/openstudio/mobile/Bridge.java`, `KeepAliveService.java`
+  `src/abridge_android.rs` + `android/java/com/openstudio/mobile/Bridge.java`, `MainActivity.java` (NativeActivity subclass: routes Back to Rust), `KeepAliveService.java`, widgets (`Widgets.java`, `QuickWidgetProvider.java`, `RecentWidgetProvider.java`, `WidgetActionActivity.java`)
 - `build_apk.py` — compiles Bridge.java with javac + d8 (`classes.dex`), links resources with aapt2,
   packages both ABIs (arm64-v8a + x86_64), aligns and signs with apksigner
-  → `..\dist\android\OpenStudio-1.1.0.apk` (versionCode 9)
+  → `..\dist\android\OpenStudio-1.2.0.apk` (versionCode 10)
 - `debug.keystore` — local debug signing key (created automatically by `build_apk.py` if missing)
 
 ## Requirements
@@ -30,6 +30,15 @@ Two widgets (long-press the home screen → *Widgets* → *OpenStudio*):
 - While listening: the mic button turns accent-coloured and pulses, and a pill above the composer shows `Listening… speak now`, then live partial words as you speak (or `Recognizing…` while the result is finalized). Tap the mic again to stop.
 - The final text is inserted into the composer prompt (English → `en-US`, Arabic → `ar-SA`). The first use asks for the **microphone** permission; if no speech recognizer exists on the device, or there is no network, or nothing was understood, a clear toast explains what happened. There is also a 22 s safety timeout so the mic can never get stuck on “listening”.
 - Implemented with Android's `SpeechRecognizer` (`Bridge.startVoice/stopVoice`); results are delivered to Rust through the registered native callback `nativeVoice(kind, text)`.
+
+## Conversations (saved on device)
+- **Chats persist across restarts** — up to 60 recent chats (80 items each) are saved to `files/chats.json` when you send, finish, stop, rename, delete or toggle NSFW. Text and metadata are stored; generated images stay in your Library and are re-decoded **lazily on a worker thread** the first time the chat is shown again (soft pulsing placeholder while they load). Jobs interrupted by closing the app come back as “tap Try again”.
+- **3-dot chat menu** — every row in the sidebar has a **⋮** button: **Rename** opens a dialog typed with the device keyboard (auto-focused, Save / Cancel, max 48 chars), **Delete** switches to *Tap again to delete* (so a single stray tap can't wipe a chat; deleting the chat that is currently generating stops its job first and re-points pending work safely at the remaining chats). Home also shows a toast (“Chat deleted” / “Chat renamed”).
+- **Chat title** — the active chat's title appears in the top bar (truncated to 26 chars); a new chat is named after its first prompt automatically. **New chat** reuses an existing empty chat instead of piling up empty rows.
+- **Stale job events are ignored** — progress/done/failed/accepted events that arrive after a stop or delete can no longer touch another chat or resurrect a stopped job.
+
+## Back button & gestures
+- Pressing system **Back** is handled in Rust (winit delivers it as `BrowserBack`; `MainActivity.onBackPressed` is a belt-and-braces fallback) and closes the top-most surface in order: rename dialog → chat menu → voice dictation → image viewer → library viewer → Library → sheet (About returns to Settings first) → sidebar → keyboard. Only when nothing is open does it call `Bridge.minimizeApp()` (`moveTaskToBack`) so the app stays alive in the background instead of exiting.
 
 ## Features
 - **Opens straight into the app** — no passcode / lock screen (the LAN protocol still authenticates
@@ -62,11 +71,13 @@ Two widgets (long-press the home screen → *Widgets* → *OpenStudio*):
 - **Dark + Light themes**, **English + العربية (RTL, IBM Plex Sans Arabic)**.
 - **Settings sheet**: theme, language, animations toggle, PC connection status/ping, *Find PC again*,
   *Forget this PC*, manual IP connect, traffic stats, **Update**, **About**.
-- **Stability & older Android**: release builds unwind on panic (logged + recovered, never killed silently), the job thread converts any unexpected error into a clean “try again” message, the network + thumbnail worker threads self-heal, `largeHeap` is enabled for low-RAM phones, and the app targets **Android 7.0+** with GLES fallback.
+- **Stability & older Android**: release builds unwind on panic (logged + recovered, never killed silently), the job thread converts any unexpected error into a clean “try again” message, the network + thumbnail worker threads self-heal, lazy chat image decoding runs off the UI thread with per-file error isolation, `largeHeap` is enabled for low-RAM phones, and the app targets **Android 7.0+** with GLES fallback.
 - **Updates**: the app checks the latest release of `github.com/mdc385/OpenStudio` a few
-  seconds after launch (and on *Settings → Update*). When a newer version exists the Update button
-  turns accent-colored (`Update v1.0.x`), a toast announces it, and tapping it opens the GitHub
-  release APK download in the device browser for installation.
+  seconds after launch, again whenever you open Settings (if the last check failed or hasn't run yet),
+  and on tapping the Update button. When a newer version exists the Update button turns accent-coloured
+  (`Update vX.Y.Z`), a toast announces it, and tapping it opens the GitHub release APK download in the
+  device browser for installation. When you already have the latest version the button shows a green
+  **✓ No update** state, and tapping it re-checks and confirms “OpenStudio is up to date”.
 
 ## Performance (0.6.0+)
 - **Instant typing** — `Bridge.java` TextWatcher → `nativeWake` → `request_repaint()` on the next frame.
@@ -86,7 +97,7 @@ Two widgets (long-press the home screen → *Widgets* → *OpenStudio*):
 
 ## Install
 1. Keep **OpenStudio on the PC** open (LAN server on port `8765`, discovery UDP `45678`).
-2. Install `OpenStudio-1.1.0.apk` (`adb install -r …`).
+2. Install `OpenStudio-1.2.0.apk` (`adb install -r …`).
 3. Phone and PC on the same Wi‑Fi. Open the app — it finds the PC and connects automatically.
 4. Models shown on the phone are exactly the models installed on the PC (PC → **Runtimes & Models**).
 
@@ -100,10 +111,10 @@ Two widgets (long-press the home screen → *Widgets* → *OpenStudio*):
 ```powershell
 cd android\OpenStudioMobile
 $ndk = "D:\Android\sdk\ndk\28.2.13676358\toolchains\llvm\prebuilt\windows-x86_64\bin"
-$env:CC_aarch64_linux_android = "$ndk\aarch64-linux-android26-clang.cmd"
+$env:CC_aarch64_linux_android = "$ndk\aarch64-linux-android24-clang.cmd"
 $env:AR_aarch64_linux_android = "$ndk\llvm-ar.exe"
 cargo build --release --lib --target aarch64-linux-android
-$env:CC_x86_64_linux_android = "$ndk\x86_64-linux-android26-clang.cmd"
+$env:CC_x86_64_linux_android = "$ndk\x86_64-linux-android24-clang.cmd"
 $env:AR_x86_64_linux_android = "$ndk\llvm-ar.exe"
 cargo build --release --lib --target x86_64-linux-android
 cd ..

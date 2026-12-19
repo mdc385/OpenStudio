@@ -21,11 +21,13 @@ Created & maintained by **mdc385 (Xoventic)** · [Free to use with credit](LICEN
 | 🖼️ **Local Library** | Every generated image is saved automatically in `Pictures\Library` with a sidecar JSON (prompt, model, size, seed, time). Justified gallery, viewer, prompt reuse, share, reveal in Explorer. |
 | 📱 **Android app** | Connects to your PC automatically on the same Wi‑Fi (UDP discovery + saved endpoint), shows **only the models your PC actually has installed** — download a model on the PC and it appears on the phone instantly. Native device keyboard, background generation with notification, full-screen viewer, share/download to `Pictures/Library`. Runs on **Android 7.0 (API 24) and newer**, with a GLES fallback for devices without Vulkan. |
 | 🧩 **Home-screen widgets** | **OpenStudio Quick** (4×2): live status (`● PC connected` + current model) with **+ Create**, **Voice** and **Library** buttons — Create opens a fresh chat with the keyboard, Voice starts dictation immediately, Library opens your gallery. **OpenStudio Recent** (3×2): shows your newest generated image, updates automatically when a new image lands, tap to open the Library. |
+| 💬 **Conversations** | Every chat is saved on the phone and restored on the next launch (text + metadata in `chats.json`, images loaded lazily from your Library). A **3-dot button** on each chat in the sidebar offers **Rename** (with the device keyboard) and **Delete** (tap again to confirm; deleting the chat that is generating stops its job first). The active chat's title shows in the top bar, and the first prompt names the chat automatically. |
+| ◀️ **Back button** | The Android Back button / gesture closes the top-most surface first — rename dialog, 3-dot menu, viewer, Library, sheet, sidebar or keyboard — and only sends the app to the background when nothing is open, instead of closing it. |
 | 🎤 **Voice → text** | Tap the microphone button in the composer (or the widget's *Voice* button) and speak — partial words appear live in a listening pill, the final text is inserted into the prompt, in English or Arabic. Uses the device's own speech recognizer, asks for microphone permission the first time, and degrades with clear messages when no recognizer is available (you can still use your keyboard's mic key). |
 | 🔒 **NSFW lock** | Mark any image NSFW; locked images are hidden until you enter the secret code **385** (session unlock, also re-lock). Same on desktop, phone and in the gallery. |
 | 📊 **Model & System monitor** | Live CPU, GPU (load + temperature), RAM, VRAM, disk bars, current model + ComfyUI status, rolling model log (click the VRAM meter in the title bar). |
 | 🔌 **Power card** | Stop the servers & free GPU VRAM, or shut down the PC, straight from the title bar. |
-| 🔄 **Built-in updates** | Windows app checks GitHub Releases and offers an **Update** button right inside the app (downloads and runs the new installer). Android shows the available version in **Settings → Update** and opens the new APK download from the GitHub release. |
+| 🔄 **Built-in updates** | Windows app checks GitHub Releases and offers an **Update** button right inside the app (downloads and runs the new installer). Android shows the available version in **Settings → Update** (or a green **✓ No update** when you're on the latest version; it re-checks automatically when you open Settings) and opens the new APK download from the GitHub release. |
 | 🧹 **Clean installer & uninstaller** | Terms & license page → extract/install screen ("All done") → checkboxes for a Desktop shortcut and Launch. Uninstall from Windows *Apps & Features* or the app: choose **keep models & runtime** (reinstall reuses them instantly) or **remove everything**. `Pictures\Library` is never deleted. |
 | ⚡ **Smooth & fast** | 100% Rust on both ends; the Android client is event-driven (0 frames idle, 60 fps while animating, instant typing wake, cached thumbnails). |
 
@@ -35,15 +37,15 @@ Grab the latest builds from **[GitHub Releases](https://github.com/mdc385/OpenSt
 
 | Platform | File | Notes |
 |---|---|---|
-| Windows 10/11 x64 | `OpenStudio-Setup-1.1.0.exe` | Installer (≈25 MB). No admin rights needed — installs to `%LOCALAPPDATA%\Programs\OpenStudio`. |
-| Android 7.0+ | `OpenStudio-1.1.0.apk` | Signed APK (arm64-v8a phones + x86_64 emulator). |
+| Windows 10/11 x64 | `OpenStudio-Setup-1.2.0.exe` | Installer (≈25 MB). No admin rights needed — installs to `%LOCALAPPDATA%\Programs\OpenStudio`. |
+| Android 7.0+ | `OpenStudio-1.2.0.apk` | Signed APK (arm64-v8a phones + x86_64 emulator). |
 
 > **Models and runtimes are not bundled.** After installing the Windows app, press the **download icon** next to the VRAM meter in the title bar → **Runtimes & Models** → *Install* the runtime (~2 GB download) and *Download* the models you want (Z-Image-Turbo 9.8 GB, Illustrious XL 6.9 GB, Sana-Sprint 7.8 GB). Downloads are resumable and can be removed individually at any time. A CUDA/NVIDIA GPU with ~8 GB VRAM is recommended.
 
 ## 🚀 Quick start
 
-1. **PC** — run `OpenStudio-Setup-1.1.0.exe`, accept the terms, pick Desktop shortcut / Launch, then in the app's **Runtimes & Models** screen install the runtime and download a model. The app automatically starts ComfyUI (and the SANA worker when needed) and opens the LAN server on `:8765`.
-2. **Phone** — install `OpenStudio-1.1.0.apk`. Open it: it finds the PC on the same Wi‑Fi automatically (or set the IP in *Settings → PC Connection*). The model chip in the composer lists only the models installed on your PC.
+1. **PC** — run `OpenStudio-Setup-1.2.0.exe`, accept the terms, pick Desktop shortcut / Launch, then in the app's **Runtimes & Models** screen install the runtime and download a model. The app automatically starts ComfyUI (and the SANA worker when needed) and opens the LAN server on `:8765`.
+2. **Phone** — install `OpenStudio-1.2.0.apk`. Open it: it finds the PC on the same Wi‑Fi automatically (or set the IP in *Settings → PC Connection*). The model chip in the composer lists only the models installed on your PC.
 3. Type a prompt and hit send — the image is generated on the PC, shown on the phone, and saved to the phone's own Library and to `Pictures\Library` on the PC.
 4. New versions appear in-app (Windows: **Runtimes & Models → Update**; Android: **Settings → Update**). You can also star/watch this repo on GitHub.
 
@@ -82,9 +84,9 @@ cargo build --release       # -> OpenStudio-Setup.exe (embeds dist\OpenStudio.ex
 # Android APK (arm64-v8a + x86_64)
 cd android\OpenStudioMobile
 $ndk = "D:\Android\sdk\ndk\28.2.13676358\toolchains\llvm\prebuilt\windows-x86_64\bin"
-$env:CC_aarch64_linux_android = "$ndk\aarch64-linux-android26-clang.cmd"; $env:AR_aarch64_linux_android = "$ndk\llvm-ar.exe"
+$env:CC_aarch64_linux_android = "$ndk\aarch64-linux-android24-clang.cmd"; $env:AR_aarch64_linux_android = "$ndk\llvm-ar.exe"
 cargo build --release --lib --target aarch64-linux-android
-$env:CC_x86_64_linux_android = "$ndk\x86_64-linux-android26-clang.cmd"; $env:AR_x86_64_linux_android = "$ndk\llvm-ar.exe"
+$env:CC_x86_64_linux_android = "$ndk\x86_64-linux-android24-clang.cmd"; $env:AR_x86_64_linux_android = "$ndk\llvm-ar.exe"
 cargo build --release --lib --target x86_64-linux-android
 cd ..
 python build_apk.py         # -> ..\dist\android\OpenStudio-<version>.apk

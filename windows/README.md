@@ -1,10 +1,10 @@
-# OpenStudio for Windows — v1.1.0
+# OpenStudio for Windows — v1.2.0
 
 100% Rust desktop image studio (egui / eframe 0.38, wgpu) that runs local AI models on your own
 PC and serves the OpenStudio Android client over Wi‑Fi. Created by **mdc385 (Xoventic)**.
 
 - `studio/` — the app crate (`src/main.rs`, `src/prompt_algo.rs`, embedded fonts / icons / model icons / 7zr)
-- `installer/` — installer & uninstaller crate (`OpenStudio-Setup-1.1.0.exe`)
+- `installer/` — installer & uninstaller crate (`OpenStudio-Setup-1.2.0.exe`)
 - `sana_sprint_server.py` — local diffusers worker for Sana-Sprint (`127.0.0.1:8189`)
 
 ## How it works
@@ -113,7 +113,7 @@ Copy-Item target\release\OpenStudio.exe ..\..\dist\OpenStudio.exe -Force
 # 3) installer / uninstaller
 cd ..\installer
 cargo build --release
-# -> target\release\OpenStudio-Setup.exe  (copy as dist\OpenStudio-Setup-1.1.0.exe for a release)
+# -> target\release\OpenStudio-Setup.exe  (copy as dist\OpenStudio-Setup-1.2.0.exe for a release)
 ```
 
 Build-time assets: `studio/assets/` (fonts, Lucide icon font, model icons, app icon) and

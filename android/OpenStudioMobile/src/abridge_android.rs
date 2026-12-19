@@ -107,6 +107,11 @@ pub fn refresh_widgets() {
     call_void0("refreshWidgets");
 }
 
+/// Back pressed with nothing open: keep the app alive in the background.
+pub fn minimize_app() {
+    call_void0("minimizeApp");
+}
+
 /// Called once from android_main (before eframe starts).
 pub fn init(app: &android_activity::AndroidApp) {
     let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;

@@ -16,7 +16,7 @@ public class WidgetActionActivity extends Activity {
             if (action == null || action.isEmpty()) action = "open";
             Bridge.setPendingAction(action);
             Intent launch = new Intent();
-            launch.setClassName(this, "android.app.NativeActivity");
+            launch.setClassName(this, "com.openstudio.mobile.MainActivity");
             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             startActivity(launch);
         } catch (Throwable t) {}

@@ -46,6 +46,7 @@ mod abridge {
     pub fn take_action() -> String { String::new() }
     pub fn update_widget_status(_status: &str, _online: bool, _model: &str) {}
     pub fn refresh_widgets() {}
+    pub fn minimize_app() {}
 }
 
 // shared prompt-suggestion engine (same file is included by the desktop app)
@@ -55,7 +56,7 @@ include!("prompt_algo.rs");
 const PASSCODE: &str = "385i22722939";
 const DEFAULT_PORT: u16 = 8765;
 const DISCOVERY_PORT: u16 = 45678;
-const APP_VERSION: &str = "1.1.0";
+const APP_VERSION: &str = "1.2.0";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 const DEVELOPER: &str = "Xoventic";
 
@@ -91,6 +92,8 @@ const IC_IMAGES: &str = "\u{e5c4}";
 const IC_IMAGE: &str = "\u{e0f6}";
 const IC_DOWNLOAD: &str = "\u{e0b2}";
 const IC_SHARE: &str = "\u{e156}";
+const IC_ELLIPSIS_V: &str = "\u{e0b7}";
+const IC_PENCIL: &str = "\u{e1f9}";
 const IC_MIC: &str = "\u{e118}";
 
 static ANIMS: AtomicBool = AtomicBool::new(true);
@@ -610,6 +613,184 @@ fn compute_suggestions_m() -> Vec<String> {
     }
 }
 
+fn chats_path_m() -> PathBuf {
+    data_dir().join("chats.json")
+}
+
+/// Persist the conversations (text + metadata; generated images are referenced by their path in the
+/// local library and loaded lazily when the chat is shown again).
+fn save_chats_m(chats: &[Chat], active: usize) {
+    let mut arr: Vec<serde_json::Value> = Vec::new();
+    let start = chats.len().saturating_sub(60);
+    for ch in &chats[start..] {
+        let mut items: Vec<serde_json::Value> = Vec::new();
+        let istart = ch.items.len().saturating_sub(80);
+        for it in &ch.items[istart..] {
+            match it {
+                Item::User(t) => items.push(json!({"k": "u", "t": t})),
+                Item::Asst(m) => {
+                    let mut o = json!({"k": "a", "p": m.prompt, "m": m.model, "s": m.size_idx});
+                    match &m.state {
+                        AsstState::Done { w, h, secs, path, nsfw, .. } => {
+                            o["st"] = json!("done");
+                            o["w"] = json!(w);
+                            o["h"] = json!(h);
+                            o["secs"] = json!(secs);
+                            o["nsfw"] = json!(nsfw);
+                            if let Some(p) = path {
+                                o["path"] = json!(p.to_string_lossy());
+                            }
+                        }
+                        AsstState::Failed { err, busy } => {
+                            o["st"] = json!("failed");
+                            o["err"] = json!(err);
+                            o["busy"] = json!(busy);
+                        }
+                        AsstState::Pending { .. } => {
+                            // still generating: becomes an "interrupted" card if the app closes now
+                            o["st"] = json!("pending");
+                        }
+                    }
+                    items.push(o);
+                }
+            }
+        }
+        arr.push(json!({"title": ch.title, "items": items}));
+    }
+    let active_rel = active.saturating_sub(start);
+    let root = json!({"v": 1, "active": active_rel, "chats": arr});
+    let path = chats_path_m();
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, root.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn load_chats_m() -> (Vec<Chat>, usize) {
+    let mut chats: Vec<Chat> = Vec::new();
+    let mut active = 0usize;
+    if let Ok(txt) = std::fs::read_to_string(chats_path_m()) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+            if let Some(arr) = v.get("chats").and_then(|x| x.as_array()) {
+                for c in arr {
+                    let title = c.get("title").and_then(|x| x.as_str()).unwrap_or("New chat").to_string();
+                    let mut items: Vec<Item> = Vec::new();
+                    if let Some(its) = c.get("items").and_then(|x| x.as_array()) {
+                        for it in its {
+                            match it.get("k").and_then(|x| x.as_str()).unwrap_or("") {
+                                "u" => {
+                                    let tx = it.get("t").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                    if !tx.is_empty() {
+                                        items.push(Item::User(tx));
+                                    }
+                                }
+                                "a" => {
+                                    let prompt = it.get("p").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                    let mi = it.get("m").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                                    let model = if mi < MODELS.len() { mi } else { 0 };
+                                    let si = it.get("s").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                                    let size_idx = if si < SIZES.len() { si } else { 0 };
+                                    let st = it.get("st").and_then(|x| x.as_str()).unwrap_or("failed");
+                                    let state = match st {
+                                        "done" => {
+                                            let w = it.get("w").and_then(|x| x.as_u64()).unwrap_or(1024).clamp(1, 8192) as u32;
+                                            let h = it.get("h").and_then(|x| x.as_u64()).unwrap_or(1024).clamp(1, 8192) as u32;
+                                            let secs = it.get("secs").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                                            let nsfw = it.get("nsfw").and_then(|x| x.as_bool()).unwrap_or(false);
+                                            let path = it.get("path").and_then(|x| x.as_str()).filter(|p| !p.is_empty()).map(PathBuf::from);
+                                            AsstState::Done { tex: None, w, h, secs, path, nsfw }
+                                        }
+                                        "pending" => AsstState::Failed {
+                                            err: msg("Generation was interrupted when the app closed — tap Try again.", "انقطع التوليد عند إغلاق التطبيق — اضغط إعادة المحاولة."),
+                                            busy: false,
+                                        },
+                                        _ => {
+                                            let err = it.get("err").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                            let busy = it.get("busy").and_then(|x| x.as_bool()).unwrap_or(false);
+                                            AsstState::Failed { err, busy }
+                                        }
+                                    };
+                                    items.push(Item::Asst(AsstMsg { prompt, model, size_idx, state }));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    chats.push(Chat { title, items });
+                }
+            }
+            active = v.get("active").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+        }
+    }
+    if chats.is_empty() {
+        chats.push(Chat { title: "New chat".into(), items: Vec::new() });
+    }
+    let active = active.min(chats.len().saturating_sub(1));
+    (chats, active)
+}
+
+/// Lazy texture for images restored from chats.json: decoded on a worker thread, cached by
+/// path + mtime. While it is loading this returns None and keeps the UI repainting.
+fn chat_tex_get(ctx: &egui::Context, path: &std::path::Path) -> Option<egui::TextureHandle> {
+    #[derive(Clone)]
+    struct E {
+        mtime: u64,
+        tex: Option<egui::TextureHandle>,
+        started: Option<Instant>,
+        failed: bool,
+    }
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, E>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mtime = file_mtime_ms(path);
+    let mut spawn = false;
+    {
+        let Ok(mut map) = cache.lock() else { return None };
+        let e = map.entry(path.to_path_buf()).or_insert(E { mtime, tex: None, started: None, failed: false });
+        if e.mtime != mtime {
+            e.mtime = mtime;
+            e.tex = None;
+            e.started = None;
+            e.failed = false;
+        }
+        if let Some(tx) = &e.tex {
+            return Some(tx.clone());
+        }
+        if e.failed {
+            return None;
+        }
+        if e.started.map(|s| s.elapsed() > Duration::from_secs(15)).unwrap_or(true) {
+            e.started = Some(Instant::now());
+            spawn = true;
+        }
+    }
+    if spawn {
+        let path2 = path.to_path_buf();
+        let ctx2 = ctx.clone();
+        thread::spawn(move || {
+            let tex = image::open(&path2).ok().map(|im| {
+                let rgba = im.to_rgba8();
+                let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                let col = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
+                ctx2.load_texture(format!("chatimg-{}", path2.display()), col, egui::TextureOptions::LINEAR)
+            });
+            let failed = tex.is_none();
+            if let Ok(mut map) = cache.lock() {
+                if let Some(e) = map.get_mut(&path2) {
+                    if e.mtime == mtime {
+                        if let Some(tx) = tex {
+                            e.tex = Some(tx);
+                        }
+                        e.failed = failed;
+                    }
+                }
+            }
+            ctx2.request_repaint();
+        });
+    }
+    ctx.request_repaint_after(Duration::from_millis(80));
+    None
+}
+
 fn load_settings_file() -> AppSettings {
     let mut s = AppSettings::default();
     if let Ok(txt) = std::fs::read_to_string(data_dir().join("settings.cfg")) {
@@ -722,7 +903,7 @@ const SIZES: [(&str, u32, u32); 3] = [("1:1", 1024, 1024), ("16:9", 1344, 768), 
 
 enum AsstState {
     Pending { started: Instant, stage: String, prog: f32, eta: Option<f32>, step: (u32, u32), live: bool },
-    Done { tex: egui::TextureHandle, w: u32, h: u32, secs: f32, path: Option<PathBuf>, nsfw: bool },
+    Done { tex: Option<egui::TextureHandle>, w: u32, h: u32, secs: f32, path: Option<PathBuf>, nsfw: bool },
     Failed { err: String, busy: bool },
 }
 
@@ -1322,6 +1503,14 @@ pub struct MobileApp {
     voice_partial: String,
     voice_t0: Instant,
     widget_sig: (bool, bool, bool, usize, usize, bool),
+    chat_menu: Option<usize>, // index of the chat whose 3-dot menu is open
+    chat_menu_confirm: bool,  // delete pressed once -> "tap again to delete"
+    chat_menu_pos: Pos2,      // where the 3-dot menu is anchored (bottom of the dot button)
+    rename_open: bool,
+    rename_open_at: Instant,
+    rename_idx: usize,
+    rename_text: String,
+    kb_target_rename: bool,
 
     settings: AppSettings,
     ip_input: String,
@@ -1399,6 +1588,8 @@ impl MobileApp {
             let _ = scan_tx.send(Ev::Library(items));
             scan_ctx.request_repaint();
         });
+        // restore saved conversations (text + metadata; images are loaded lazily from the library)
+        let (chats, active_chat) = load_chats_m();
         // make sure home-screen widgets exist and reflect the current library
         abridge::refresh_widgets();
         // history sync + smart suggestions read the prompt history and every library sidecar: keep
@@ -1421,8 +1612,8 @@ impl MobileApp {
             tx,
             rx,
             conn: load_saved().map(|(h, p)| Conn { ip: h, port: p, ..Conn::default() }).unwrap_or_default(),
-            chats: vec![Chat { title: "New chat".into(), items: Vec::new() }],
-            active: 0,
+            chats,
+            active: active_chat,
             sidebar_open: false,
             sheet: SheetKind::None,
             viewer: None,
@@ -1465,6 +1656,14 @@ impl MobileApp {
             voice_partial: String::new(),
             voice_t0: Instant::now(),
             widget_sig: (false, false, false, usize::MAX, usize::MAX, false),
+            chat_menu: None,
+            chat_menu_confirm: false,
+            chat_menu_pos: Pos2::ZERO,
+            rename_open: false,
+            rename_open_at: Instant::now(),
+            rename_idx: 0,
+            rename_text: String::new(),
+            kb_target_rename: false,
             settings,
             ip_input,
             ip_focus: false,
@@ -1661,10 +1860,62 @@ impl MobileApp {
                 self.close_ime();
                 self.refresh_library_async();
             }
+            "back" => self.handle_back(ctx),
             _ => {
                 self.sidebar_open = false;
                 self.sheet = SheetKind::None;
             }
+        }
+    }
+
+    /// Android hardware/gesture Back: close the top-most surface first; only send the app to the
+    /// background when nothing is open (instead of finishing the activity).
+    fn handle_back(&mut self, _ctx: &egui::Context) {
+        if self.locked {
+            return;
+        }
+        if self.rename_open {
+            self.finish_rename(false);
+        } else if self.chat_menu.is_some() {
+            self.chat_menu = None;
+            self.chat_menu_confirm = false;
+        } else if self.voice != 0 {
+            self.stop_voice_state();
+        } else if self.viewer.is_some() {
+            self.viewer = None;
+        } else if self.lib_viewer.is_some() {
+            self.lib_viewer = None;
+            self.lib_delete_confirm = None;
+        } else if self.library_open {
+            self.library_open = false;
+            self.lib_delete_confirm = None;
+        } else if self.sheet == SheetKind::About {
+            self.sheet = SheetKind::Settings;
+        } else if self.sheet != SheetKind::None {
+            self.sheet = SheetKind::None;
+            self.close_ime();
+        } else if self.sidebar_open {
+            self.sidebar_open = false;
+            self.chat_menu = None;
+            self.chat_menu_confirm = false;
+        } else if self.kb_open || self.kb_target_ip || self.kb_target_rename {
+            self.close_ime();
+        } else {
+            abridge::minimize_app();
+        }
+    }
+
+    /// Open the Settings sheet. If the last update check failed or has not run yet, retry it
+    /// silently so the Update button can show "No update" / the new version without a restart.
+    fn open_settings(&mut self, ctx: &egui::Context) {
+        self.sheet = SheetKind::Settings;
+        self.chat_menu = None;
+        self.chat_menu_confirm = false;
+        self.close_ime();
+        if !self.upd_checking && (!self.upd_checked || self.upd_err.is_some()) {
+            self.upd_checking = true;
+            self.upd_manual = false;
+            spawn_update_check(self.tx.clone(), ctx.clone());
         }
     }
 
@@ -1742,6 +1993,7 @@ impl MobileApp {
                 }
             }
         }
+        self.save_chats();
     }
 
     fn save_settings(&self) {
@@ -1796,6 +2048,7 @@ impl MobileApp {
         }
         self.kb_open = true;
         self.kb_target_ip = target_ip;
+        self.kb_target_rename = false;
         let cur = if target_ip { self.ip_input.clone() } else { self.input.clone() };
         self.ime_last_rust = cur.clone();
         self.ime_last_java = cur.clone();
@@ -1810,12 +2063,31 @@ impl MobileApp {
     }
 
     fn close_ime(&mut self) {
-        if self.kb_open || self.kb_target_ip {
+        if self.kb_open || self.kb_target_ip || self.kb_target_rename {
             self.kb_open = false;
             self.kb_target_ip = false;
+            self.kb_target_rename = false;
             self.ime_dp = 0.0;
             abridge::hide_keyboard();
         }
+    }
+
+    /// Open the device keyboard for the "Rename chat" dialog field.
+    fn open_ime_rename(&mut self) {
+        if self.locked || !self.rename_open {
+            return;
+        }
+        self.kb_open = true;
+        self.kb_target_ip = false;
+        self.kb_target_rename = true;
+        self.rename_open_at = Instant::now();
+        let cur = self.rename_text.clone();
+        self.ime_last_rust = cur.clone();
+        self.ime_last_java = cur.clone();
+        self.ime_pending = Some((cur.clone(), Instant::now()));
+        abridge::set_text(&cur);
+        abridge::show_keyboard();
+        self.kb_anim_until = Some(Instant::now() + Duration::from_millis(620));
     }
 
     /// Keep the hidden native EditText (default device keyboard) in sync with the Rust text fields.
@@ -1829,7 +2101,10 @@ impl MobileApp {
             if self.sheet != SheetKind::Settings && self.kb_target_ip {
                 self.close_ime();
             }
-            if !(self.kb_open || self.kb_target_ip) {
+            if !self.rename_open && self.kb_target_rename {
+                self.close_ime();
+            }
+            if !(self.kb_open || self.kb_target_ip || self.kb_target_rename) {
                 // keyboard closed: no JNI round-trips at all on the 60 fps frames of a running job
                 self.ime_dp = 0.0;
                 return;
@@ -1841,6 +2116,7 @@ impl MobileApp {
             self.ime_dp = abridge::ime_height_dp();
             let focused = self.kb_open && !self.locked;
             let target_ip = self.kb_target_ip;
+            let target_rename = self.kb_target_rename;
             let jt = abridge::get_text();
             if jt != self.ime_last_java {
                 let mut accept = true;
@@ -1861,6 +2137,10 @@ impl MobileApp {
                             let clean: String = jt.chars().filter(|ch| ch.is_ascii_digit() || *ch == '.' || *ch == ':').take(42).collect();
                             self.ip_input = clean.clone();
                             self.ime_last_rust = clean;
+                        } else if target_rename {
+                            let lim: String = jt.chars().filter(|ch| *ch != '\n' && *ch != '\r').take(48).collect();
+                            self.rename_text = lim.clone();
+                            self.ime_last_rust = lim;
                         } else if jt.contains('\n') || jt.contains('\r') {
                             let cleaned: String = jt.chars().filter(|ch| *ch != '\n' && *ch != '\r').take(3000).collect();
                             self.input = cleaned.clone();
@@ -1876,7 +2156,13 @@ impl MobileApp {
                     }
                 }
             }
-            let cur = if target_ip { self.ip_input.clone() } else { self.input.clone() };
+            let cur = if target_ip {
+                self.ip_input.clone()
+            } else if target_rename {
+                self.rename_text.clone()
+            } else {
+                self.input.clone()
+            };
             if cur != self.ime_last_rust {
                 self.ime_last_rust = cur.clone();
                 self.ime_pending = Some((cur.clone(), Instant::now()));
@@ -1915,23 +2201,98 @@ impl MobileApp {
         self.code.pop();
     }
 
+    fn save_chats(&self) {
+        save_chats_m(&self.chats, self.active);
+    }
+
+    /// New chat without piling up empty "New chat" entries: reuse an existing empty chat when there is
+    /// one, otherwise create a new one.
     fn new_chat(&mut self) {
+        let cur_empty = !self.library_open
+            && self.viewer.is_none()
+            && self.lib_viewer.is_none()
+            && self.chats.get(self.active).map(|c| c.items.is_empty()).unwrap_or(false);
+        if !cur_empty {
+            if let Some(pos) = self.chats.iter().rposition(|c| c.items.is_empty()) {
+                self.active = pos;
+            } else {
+                self.chats.push(Chat { title: "New chat".into(), items: Vec::new() });
+                self.active = self.chats.len() - 1;
+            }
+        }
         self.library_open = false;
         self.lib_viewer = None;
         self.lib_delete_confirm = None;
-        self.refresh_suggestions_async();
-        self.chats.push(Chat { title: "New chat".into(), items: Vec::new() });
-        self.active = self.chats.len() - 1;
         self.sidebar_open = false;
         self.sheet = SheetKind::None;
         self.viewer = None;
         self.focus_composer = false;
+        self.chat_menu = None;
+        self.chat_menu_confirm = false;
+        self.refresh_suggestions_async();
+        self.close_ime();
+        self.save_chats();
+    }
+
+    /// Delete a conversation (stops its job first if it is the one currently generating).
+    fn delete_chat(&mut self, idx: usize, ctx: &egui::Context) {
+        if idx >= self.chats.len() {
+            return;
+        }
+        if let Some((pc, _, _)) = self.pending {
+            if pc == idx {
+                self.stop(ctx);
+            }
+        }
+        self.chats.remove(idx);
+        if let Some((pc, _, _)) = self.pending.as_mut() {
+            if *pc > idx {
+                *pc -= 1;
+            }
+        }
+        if self.chats.is_empty() {
+            self.chats.push(Chat { title: "New chat".into(), items: Vec::new() });
+            self.active = 0;
+        } else if self.active > idx {
+            self.active -= 1;
+        } else if self.active >= self.chats.len() {
+            self.active = self.chats.len() - 1;
+        }
+        if self.rename_open && self.rename_idx == idx {
+            self.rename_open = false;
+            self.close_ime();
+        }
+        self.viewer = None;
+        self.save_chats();
+        self.toast(msg("Chat deleted", "تم حذف المحادثة"));
+    }
+
+    /// Apply or cancel the "Rename chat" dialog.
+    fn finish_rename(&mut self, commit: bool) {
+        if !self.rename_open {
+            return;
+        }
+        let idx = self.rename_idx;
+        if commit {
+            let name: String = self.rename_text.trim().chars().take(48).collect();
+            let new_title = if name.is_empty() { "New chat".to_string() } else { name };
+            if let Some(ch) = self.chats.get_mut(idx) {
+                ch.title = new_title;
+            }
+            self.save_chats();
+            self.toast(msg("Chat renamed", "تمت إعادة تسمية المحادثة"));
+        }
+        self.rename_open = false;
+        self.rename_text.clear();
         self.close_ime();
     }
 
     fn lock(&mut self) {
         self.locked = true;
         self.stop_voice_state();
+        self.chat_menu = None;
+        self.chat_menu_confirm = false;
+        self.rename_open = false;
         self.library_open = false;
         self.lib_viewer = None;
         self.lib_delete_confirm = None;
@@ -2045,22 +2406,33 @@ impl MobileApp {
                     self.conn.rx_bytes = self.conn.rx_bytes.saturating_add(rx);
                 }
                 Ev::JobAccepted { chat, item, job_id } => {
-                    self.pending = Some((chat, item, job_id));
+                    // only track the job if it still belongs to the current pending item (the user may
+                    // have stopped it or deleted its chat before the PC answered)
+                    if self.pending.as_ref().map(|(c, i, _)| *c == chat && *i == item).unwrap_or(false) {
+                        self.pending = Some((chat, item, job_id));
+                    }
                 }
                 Ev::JobProgress { chat, item, stage, prog, eta, step } => {
-                    if let Some(it) = self.chats.get_mut(chat).and_then(|c| c.items.get_mut(item)) {
-                        if let Item::Asst(m) = it {
-                            if let AsstState::Pending { stage: st, prog: pr, eta: et, step: sp, live, .. } = &mut m.state {
-                                *st = stage;
-                                *pr = prog;
-                                *et = eta;
-                                *sp = step;
-                                *live = true;
+                    // ignore late progress from a stopped / deleted job
+                    if self.pending.as_ref().map(|(c, i, _)| *c == chat && *i == item).unwrap_or(false) {
+                        if let Some(it) = self.chats.get_mut(chat).and_then(|c| c.items.get_mut(item)) {
+                            if let Item::Asst(m) = it {
+                                if let AsstState::Pending { stage: st, prog: pr, eta: et, step: sp, live, .. } = &mut m.state {
+                                    *st = stage;
+                                    *pr = prog;
+                                    *et = eta;
+                                    *sp = step;
+                                    *live = true;
+                                }
                             }
                         }
                     }
                 }
                 Ev::JobDone { chat, item, rgba, w, h, secs, path } => {
+                    // ignore a result for a job the user already stopped, deleted or replaced
+                    if !self.pending.as_ref().map(|(c, i, _)| *c == chat && *i == item).unwrap_or(false) {
+                        continue;
+                    }
                     self.pending = None;
                     let n = rgba.len() as u64;
                     self.conn.rx_bytes = self.conn.rx_bytes.saturating_add(n);
@@ -2068,7 +2440,8 @@ impl MobileApp {
                     let tex = ctx.load_texture(format!("img-{chat}-{item}-{n}-{secs:.1}"), col, egui::TextureOptions::LINEAR);
                     if let Some(it) = self.chats.get_mut(chat).and_then(|c| c.items.get_mut(item)) {
                         if let Item::Asst(m) = it {
-                            m.state = AsstState::Done { tex, w: w as u32, h: h as u32, secs, path, nsfw: false };
+                            m.state = AsstState::Done { tex: Some(tex), w: w as u32, h: h as u32, secs, path, nsfw: false };
+                            self.save_chats();
                             let t = if is_ar() { format!("الصورة جاهزة · {:.1} ث على الحاسوب", secs) } else { format!("Image ready · {:.1}s on PC", secs) };
                             self.toast(t);
                         }
@@ -2126,12 +2499,17 @@ impl MobileApp {
                     self.suggestions = v;
                 }
                 Ev::JobFailed { chat, item, err, busy } => {
+                    // ignore a late failure from a stopped / deleted job (its item is already final)
+                    if !self.pending.as_ref().map(|(c, i, _)| *c == chat && *i == item).unwrap_or(false) {
+                        continue;
+                    }
                     self.pending = None;
                     if let Some(it) = self.chats.get_mut(chat).and_then(|c| c.items.get_mut(item)) {
                         if let Item::Asst(m) = it {
                             m.state = AsstState::Failed { err, busy };
                         }
                     }
+                    self.save_chats();
                 }
             }
         }
@@ -2178,6 +2556,7 @@ impl MobileApp {
             }));
             self.pending = Some((chat, item, String::new()));
             spawn_generate(self.tx.clone(), ctx.clone(), chat, item, self.conn.ip.clone(), self.conn.port, prompt, MODELS[model].0.to_string(), SIZES[size_idx].0.to_string());
+            self.save_chats();
         }
     }
 
@@ -2196,6 +2575,7 @@ impl MobileApp {
             }
             self.pending = Some((chat, item, String::new()));
             spawn_generate(self.tx.clone(), ctx.clone(), chat, item, self.conn.ip.clone(), self.conn.port, prompt, MODELS[model].0.to_string(), SIZES[size_idx].0.to_string());
+            self.save_chats();
         }
     }
 
@@ -2208,6 +2588,7 @@ impl MobileApp {
                 m.state = AsstState::Failed { err: msg("Generation stopped.", "تم إيقاف التوليد."), busy: false };
             }
             self.toast(msg("Stopped", "تم الإيقاف"));
+            self.save_chats();
         }
     }
 }
@@ -2835,6 +3216,8 @@ fn draw_asst_body(ui: &mut egui::Ui, m: &AsstMsg, chat_idx: usize, item_idx: usi
             cp.text(cap.center(), Align2::CENTER_CENTER, pct_txt, pfont, c.accent);
         }
         AsstState::Done { tex, w: iw, h: ih, secs, path, nsfw } => {
+            // restored-from-disk images have no texture yet: decoded lazily from the library file
+            let live_tex: Option<egui::TextureHandle> = tex.clone().or_else(|| path.as_ref().and_then(|p| chat_tex_get(ui.ctx(), p)));
             let aspect = *ih as f32 / (*iw).max(1) as f32;
             let mut dw = col_w.min(560.0);
             let mut dh = dw * aspect;
@@ -2863,8 +3246,16 @@ fn draw_asst_body(ui: &mut egui::Ui, m: &AsstMsg, chat_idx: usize, item_idx: usi
                         *action = Some(AsstAction::AskPin);
                     }
                 } else {
-                    let img = egui::Image::new(egui::load::SizedTexture::new(tex.id(), draw_rect.size())).corner_radius(18);
-                    img.paint_at(ui, draw_rect);
+                    if let Some(tx) = &live_tex {
+                        let img = egui::Image::new(egui::load::SizedTexture::new(tx.id(), draw_rect.size())).corner_radius(18);
+                        img.paint_at(ui, draw_rect);
+                    } else {
+                        // image still decoding (or missing): soft placeholder while it loads
+                        let pl = ui.painter().clone();
+                        pl.rect_filled(draw_rect, CornerRadius::same(18), c.surf);
+                        let pulse = 0.45 + 0.35 * ((ui.input(|i| i.time) * 2.2).sin() as f32).abs();
+                        paint_icon(&pl, draw_rect.center(), IC_IMAGE, 30.0, c.dim.gamma_multiply(pulse));
+                    }
                     ui.painter().rect_stroke(draw_rect, CornerRadius::same(18), Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
                     let img_r = tap(ui, draw_rect, ("imgtap", chat_idx, item_idx));
                     let chip = Rect::from_min_size(Pos2::new(draw_rect.right() - 72.0, draw_rect.top() + 8.0), Vec2::new(64.0, 26.0));
@@ -3153,7 +3544,16 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
         app.sidebar_open = true;
         app.close_ime();
     }
-    let top_title = if app.library_open { T(tr("Library", "المكتبة")) } else { "OpenStudio".to_string() };
+    let top_title = if app.library_open {
+        T(tr("Library", "المكتبة"))
+    } else {
+        let tt = app.chats.get(app.active).map(|c| c.title.clone()).unwrap_or_default();
+        if tt.is_empty() || tt == "New chat" {
+            "OpenStudio".to_string()
+        } else {
+            T(&truncate_chars(&tt, 26))
+        }
+    };
     p.text(Pos2::new(screen.center().x, top + topbar_h * 0.5), Align2::CENTER_CENTER, top_title, medium(18.0), c.text);
     let new_rect = Rect::from_center_size(Pos2::new(if rtl { screen.left() + 30.0 } else { screen.right() - 30.0 }, top + topbar_h * 0.5), Vec2::splat(42.0));
     if icon_btn(ui, new_rect, IC_SQUARE_PEN, 20.0, c.text, true, c).clicked() {
@@ -3193,8 +3593,7 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
         }
         p.text(Pos2::new(if rtl { pill.right() - 28.0 } else { pill.left() + 28.0 }, pill.center().y), if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, T(&txt), font, col);
         if presp.clicked() {
-            app.sheet = SheetKind::Settings;
-            app.close_ime();
+            app.open_settings(ui.ctx());
         }
         chat_top += 34.0;
     }
@@ -3566,6 +3965,8 @@ fn draw_sidebar(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_top
                 let outside = if rtl { pos.x < origin.x + w - panel_w + ox } else { pos.x > origin.x + panel_w + ox };
                 if outside && pos.y > origin.y && pos.y < origin.y + h {
                     app.sidebar_open = false;
+                    app.chat_menu = None;
+                    app.chat_menu_confirm = false;
                 }
             }
         }
@@ -3588,6 +3989,8 @@ fn draw_sidebar(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_top
         let close_rect = Rect::from_center_size(Pos2::new(close_x, origin.y + safe_top + 24.0), Vec2::splat(38.0));
         if icon_btn(ui, close_rect, IC_X, 18.0, c.muted, true, c).clicked() {
             app.sidebar_open = false;
+            app.chat_menu = None;
+            app.chat_menu_confirm = false;
         }
         // new chat button
         let nc_rect = Rect::from_min_size(Pos2::new(lx, origin.y + safe_top + 52.0), Vec2::new(inner_w, 46.0));
@@ -3624,6 +4027,8 @@ fn draw_sidebar(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_top
             p.text(Pos2::new(lib_rect.left() + 36.0, lib_rect.center().y), Align2::LEFT_CENTER, T(tr("Library", "المكتبة")), medium(15.0), lcol);
         }
         if lresp.clicked() {
+            app.chat_menu = None;
+            app.chat_menu_confirm = false;
             app.library_open = true;
             app.sidebar_open = false;
             app.viewer = None;
@@ -3643,30 +4048,130 @@ fn draw_sidebar(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_top
         let mut row_y = list_top + 14.0;
         let footer_h = 216.0;
         let max_y = origin.y + h - safe_bottom - footer_h - 8.0;
+        let mut menu_row: Option<(usize, Rect)> = None;
+        let mut opened_menu = false;
         for idx in (0..app.chats.len()).rev() {
             if row_y + 46.0 > max_y {
                 break;
             }
             let row = Rect::from_min_size(Pos2::new(lx, row_y), Vec2::new(inner_w, 44.0));
-            let resp = tap(ui, row, ("sbchat", idx));
+            // 3-dot button sits at the end of the row (opposite the title); tapping the rest opens the chat
+            let dot_rect = Rect::from_center_size(
+                Pos2::new(if rtl { row.left() + 16.0 } else { row.right() - 16.0 }, row.center().y),
+                Vec2::splat(32.0),
+            );
+            let row_rect = if rtl {
+                Rect::from_min_max(row.min, Pos2::new(dot_rect.left(), row.max.y))
+            } else {
+                Rect::from_min_max(Pos2::new(dot_rect.right(), row.min.y), row.max)
+            };
+            let resp = tap(ui, row_rect, ("sbchat", idx));
+            let dresp = tap(ui, dot_rect, ("sbchat_dot", idx));
             let active = idx == app.active && !app.library_open;
+            let menu_open = app.chat_menu == Some(idx);
             if active {
                 p.rect_filled(row, CornerRadius::same(12), c.sidebar_active);
-            } else if resp.hovered() {
+            } else if resp.hovered() || menu_open {
                 p.rect_filled(row, CornerRadius::same(12), c.surf);
             }
-            let title = T(&truncate_chars(&app.chats[idx].title, 26));
+            let title = T(&truncate_chars(&app.chats[idx].title, 22));
             if rtl {
-                paint_icon(&p, Pos2::new(row.right() - 18.0, row.center().y), IC_MESSAGE_SQUARE, 15.0, if active { c.text } else { c.muted });
-                p.text(Pos2::new(row.right() - 34.0, row.center().y), Align2::RIGHT_CENTER, title, reg(15.0), if active { c.text } else { c.muted });
+                paint_icon(&p, Pos2::new(row.right() - 17.0, row.center().y), IC_MESSAGE_SQUARE, 15.0, if active { c.text } else { c.muted });
+                p.text(Pos2::new(row.right() - 33.0, row.center().y), Align2::RIGHT_CENTER, title, reg(15.0), if active { c.text } else { c.muted });
             } else {
-                paint_icon(&p, Pos2::new(row.left() + 18.0, row.center().y), IC_MESSAGE_SQUARE, 15.0, if active { c.text } else { c.muted });
-                p.text(Pos2::new(row.left() + 34.0, row.center().y), Align2::LEFT_CENTER, title, reg(15.0), if active { c.text } else { c.muted });
+                paint_icon(&p, Pos2::new(row.left() + 17.0, row.center().y), IC_MESSAGE_SQUARE, 15.0, if active { c.text } else { c.muted });
+                p.text(Pos2::new(row.left() + 33.0, row.center().y), Align2::LEFT_CENTER, title, reg(15.0), if active { c.text } else { c.muted });
             }
+            let dcol = if menu_open { c.accent } else if dresp.hovered() || dresp.is_pointer_button_down_on() { c.text } else { c.dim };
+            paint_icon(&p, dot_rect.center(), IC_ELLIPSIS_V, 17.0, dcol);
             if resp.clicked() {
                 select = Some(idx);
             }
+            if dresp.clicked() {
+                if menu_open {
+                    app.chat_menu = None;
+                    app.chat_menu_confirm = false;
+                } else {
+                    app.chat_menu = Some(idx);
+                    app.chat_menu_confirm = false;
+                    app.chat_menu_pos = Pos2::new(dot_rect.center().x, row.bottom() + 2.0);
+                    menu_row = Some((idx, row));
+                    opened_menu = true;
+                }
+            } else if menu_open {
+                menu_row = Some((idx, row));
+            }
             row_y += 48.0;
+        }
+        // ---- 3-dot chat menu: Rename / Delete ----
+        if let Some((mi, mrow)) = menu_row {
+            let mw = 196.0_f32;
+            let mh = 108.0_f32;
+            let mx = if rtl {
+                (app.chat_menu_pos.x - mw + 16.0).clamp(panel.left() + 8.0, panel.right() - mw - 8.0)
+            } else {
+                (app.chat_menu_pos.x - 16.0).clamp(panel.left() + 8.0, panel.right() - mw - 8.0)
+            };
+            let mut my = app.chat_menu_pos.y;
+            if my + mh > origin.y + h - safe_bottom - 8.0 {
+                my = (mrow.top() - mh - 2.0).max(origin.y + safe_top + 4.0);
+            }
+            let mrect = Rect::from_min_size(Pos2::new(mx, my), Vec2::new(mw, mh));
+            p.rect_filled(mrect.translate(Vec2::new(0.0, 3.0)), CornerRadius::same(16), Color32::from_black_alpha(70));
+            p.rect_filled(mrect, CornerRadius::same(16), c.surf2);
+            p.rect_stroke(mrect, CornerRadius::same(16), Stroke::new(1.0, c.border_hi), egui::StrokeKind::Inside);
+            let r1 = Rect::from_min_size(Pos2::new(mrect.left() + 6.0, mrect.top() + 6.0), Vec2::new(mw - 12.0, 44.0));
+            let r2 = Rect::from_min_size(Pos2::new(mrect.left() + 6.0, mrect.top() + 56.0), Vec2::new(mw - 12.0, 44.0));
+            let ir1 = tap(ui, r1, "chatmenu_rename");
+            let ir2 = tap(ui, r2, "chatmenu_delete");
+            let hv1 = ir1.hovered() || ir1.is_pointer_button_down_on();
+            let hv2 = ir2.hovered() || ir2.is_pointer_button_down_on();
+            p.rect_filled(r1, CornerRadius::same(11), if hv1 { c.surf3 } else { c.surf2 });
+            p.rect_filled(r2, CornerRadius::same(11), if hv2 { c.surf3 } else { c.surf2 });
+            let f1 = reg(14.5);
+            let lbl_rename = T(tr("Rename", "إعادة تسمية"));
+            let lbl_del = if app.chat_menu_confirm {
+                T(tr("Tap again to delete", "اضغط مرة أخرى للحذف"))
+            } else {
+                T(tr("Delete", "حذف"))
+            };
+            let del_col = c.red;
+            if rtl {
+                paint_icon(&p, Pos2::new(r1.right() - 22.0, r1.center().y), IC_PENCIL, 15.0, c.muted);
+                p.text(Pos2::new(r1.right() - 38.0, r1.center().y), Align2::RIGHT_CENTER, lbl_rename, f1.clone(), c.text);
+                paint_icon(&p, Pos2::new(r2.right() - 22.0, r2.center().y), IC_TRASH, 15.0, del_col);
+                p.text(Pos2::new(r2.right() - 38.0, r2.center().y), Align2::RIGHT_CENTER, lbl_del, f1.clone(), del_col);
+            } else {
+                paint_icon(&p, Pos2::new(r1.left() + 22.0, r1.center().y), IC_PENCIL, 15.0, c.muted);
+                p.text(Pos2::new(r1.left() + 38.0, r1.center().y), Align2::LEFT_CENTER, lbl_rename, f1.clone(), c.text);
+                paint_icon(&p, Pos2::new(r2.left() + 22.0, r2.center().y), IC_TRASH, 15.0, del_col);
+                p.text(Pos2::new(r2.left() + 38.0, r2.center().y), Align2::LEFT_CENTER, lbl_del, f1.clone(), del_col);
+            }
+            if ir1.clicked() {
+                // rename: open the dialog with the native keyboard on the name field
+                app.rename_open = true;
+                app.rename_idx = mi;
+                let cur = app.chats.get(mi).map(|c| c.title.clone()).unwrap_or_default();
+                app.rename_text = if cur == "New chat" || cur == "محادثة جديدة" { String::new() } else { cur };
+                app.chat_menu = None;
+                app.chat_menu_confirm = false;
+                app.open_ime_rename();
+            } else if ir2.clicked() {
+                if app.chat_menu_confirm {
+                    app.chat_menu = None;
+                    app.chat_menu_confirm = false;
+                    app.delete_chat(mi, ui.ctx());
+                } else {
+                    app.chat_menu_confirm = true;
+                }
+            } else if !opened_menu {
+                let clicked = ui.input(|i| i.pointer.any_click());
+                let pos = ui.input(|i| i.pointer.interact_pos());
+                if clicked && pos.map(|q| !mrect.contains(q)).unwrap_or(true) {
+                    app.chat_menu = None;
+                    app.chat_menu_confirm = false;
+                }
+            }
         }
         if let Some(i) = select {
             app.active = i;
@@ -3676,6 +4181,8 @@ fn draw_sidebar(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_top
             app.lib_viewer = None;
             app.lib_delete_confirm = None;
             app.sheet = SheetKind::None;
+            app.chat_menu = None;
+            app.chat_menu_confirm = false;
             app.close_ime();
         }
         // footer: connection card
@@ -3720,7 +4227,7 @@ fn draw_sidebar(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_top
         }
         if sr.clicked() {
             app.sidebar_open = false;
-            app.sheet = SheetKind::Settings;
+            app.open_settings(ctx);
         }
         let ver = T(&format!("OpenStudio {APP_VERSION} · {}", tr("Rust only", "Rust فقط")));
         if rtl {
@@ -4022,6 +4529,7 @@ fn draw_settings_sheet(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, s
         let upd_rect = Rect::from_min_size(Pos2::new(if rtl { x0 + half_w + 8.0 } else { x0 }, y + 38.0), Vec2::new(half_w, 40.0));
         let about_rect = Rect::from_min_size(Pos2::new(if rtl { x0 } else { x0 + half_w + 8.0 }, y + 38.0), Vec2::new(half_w, 40.0));
         let has_update = app.upd_latest.is_some();
+        let no_update = app.upd_checked && !has_update && app.upd_err.is_none() && !app.upd_checking;
         let ur = tap(ui, upd_rect, "btn_update");
         p.rect_filled(upd_rect, CornerRadius::same(12), if has_update { c.accent_bg } else if ur.hovered() { c.surf3 } else { c.surf2.gamma_multiply(0.6) });
         p.rect_stroke(upd_rect, CornerRadius::same(12), Stroke::new(1.0, if has_update { c.accent_soft } else { c.border }), egui::StrokeKind::Inside);
@@ -4029,11 +4537,20 @@ fn draw_settings_sheet(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, s
             format!("{} v{}", tr("Update", "تحديث"), u.version)
         } else if app.upd_checking {
             tr("Checking…", "جارٍ التحقق…").to_string()
+        } else if no_update {
+            tr("No update", "لا يوجد تحديث").to_string()
         } else {
             tr("Update", "تحديث").to_string()
         };
-        let ucol = if has_update { c.accent } else { c.text };
-        paint_icon(&p, Pos2::new(if rtl { upd_rect.right() - 18.0 } else { upd_rect.left() + 18.0 }, upd_rect.center().y), IC_DOWNLOAD, 14.5, if has_update { c.accent } else { c.muted });
+        let ucol = if has_update { c.accent } else if no_update { c.green } else { c.text };
+        let (uicon, uicol) = if has_update {
+            (IC_DOWNLOAD, c.accent)
+        } else if no_update {
+            (IC_CHECK, c.green)
+        } else {
+            (IC_DOWNLOAD, c.muted)
+        };
+        paint_icon(&p, Pos2::new(if rtl { upd_rect.right() - 18.0 } else { upd_rect.left() + 18.0 }, upd_rect.center().y), uicon, 14.5, uicol);
         p.text(Pos2::new(if rtl { upd_rect.right() - 32.0 } else { upd_rect.left() + 32.0 }, upd_rect.center().y), if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, T(&upd_lbl), medium(13.0), ucol);
         if ur.clicked() {
             if let Some(u) = app.upd_latest.clone() {
@@ -4304,7 +4821,7 @@ fn draw_viewer(app: &mut MobileApp, ctx: &egui::Context, screen: Rect) {
         app.viewer = None;
         return;
     };
-    let tex = tex.clone();
+    let tex = tex.clone().or_else(|| path.as_ref().and_then(|p| chat_tex_get(ctx, p)));
     let path = path.clone();
     if *nsfw && !app.nsfw_unlocked {
         app.viewer = None;
@@ -4327,8 +4844,13 @@ fn draw_viewer(app: &mut MobileApp, ctx: &egui::Context, screen: Rect) {
         let sc = (avail.width() / iw).min(avail.height() / ih) * (0.94 + 0.06 * ease_out(k));
         let size = Vec2::new(iw * sc, ih * sc);
         let rect = Rect::from_center_size(avail.center(), size);
-        let img = egui::Image::new(egui::load::SizedTexture::new(tex.id(), size)).corner_radius(14);
-        img.paint_at(ui, rect);
+        if let Some(tx) = &tex {
+            let img = egui::Image::new(egui::load::SizedTexture::new(tx.id(), size)).corner_radius(14);
+            img.paint_at(ui, rect);
+        } else {
+            p.rect_filled(rect, CornerRadius::same(14), c.surf);
+            paint_icon(&p, rect.center(), IC_IMAGE, 30.0, c.dim);
+        }
         p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0, Color32::from_rgb(56, 56, 60)), egui::StrokeKind::Inside);
         let btn_bg = Color32::from_rgba_unmultiplied(40, 40, 44, 230);
         let btn_fg = Color32::from_rgb(236, 236, 238);
@@ -4484,6 +5006,101 @@ fn draw_pin_overlay(app: &mut MobileApp, ctx: &egui::Context, screen: Rect) {
                     }
                     _ => {}
                 }
+            }
+        }
+    });
+}
+
+/// "Rename chat" dialog (uses the device keyboard through the hidden EditText bridge).
+fn draw_rename_dialog(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, ime: f32) {
+    if !app.rename_open || app.locked {
+        return;
+    }
+    let c = pal();
+    let rtl = is_ar();
+    let k = anim_bool(ctx, "rename_k", true, 0.16);
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("rename_dim_layer")))
+        .rect_filled(screen, CornerRadius::same(0), Color32::from_black_alpha((170.0 * k) as u8));
+    let w = screen.width();
+    let h = screen.height();
+    let cw = (w - 40.0).min(360.0);
+    let ch = 190.0_f32;
+    let kb = if ime > 12.0 { ime } else { 0.0 };
+    egui::Area::new(egui::Id::new("rename_area")).order(egui::Order::Tooltip).fixed_pos(Pos2::ZERO).show(ctx, |ui| {
+        let (full, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+        let origin = full.min;
+        let p = ui.painter().clone();
+        let card = Rect::from_center_size(
+            Pos2::new(origin.x + w * 0.5, origin.y + (h - kb * 0.55 - 30.0) * 0.5),
+            Vec2::new(cw, ch),
+        );
+        p.rect_filled(card.translate(Vec2::new(0.0, 4.0)), CornerRadius::same(24), Color32::from_black_alpha(60));
+        p.rect_filled(card, CornerRadius::same(24), c.surf);
+        p.rect_stroke(card, CornerRadius::same(24), Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
+        // title
+        p.text(
+            Pos2::new(if rtl { card.right() - 20.0 } else { card.left() + 20.0 }, card.top() + 30.0),
+            if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
+            T(tr("Rename chat", "إعادة تسمية المحادثة")),
+            medium(17.0),
+            c.text,
+        );
+        // name field (tap -> device keyboard)
+        let field = Rect::from_min_size(Pos2::new(card.left() + 18.0, card.top() + 52.0), Vec2::new(cw - 36.0, 46.0));
+        let field_active = app.kb_open && app.kb_target_rename;
+        p.rect_filled(field, CornerRadius::same(14), c.surf2);
+        p.rect_stroke(field, CornerRadius::same(14), Stroke::new(1.0, if field_active { c.accent_soft } else { c.border_hi }), egui::StrokeKind::Inside);
+        let fr = field.shrink2(Vec2::new(14.0, 8.0));
+        let tt = ui.input(|i| i.time);
+        #[cfg(target_os = "android")]
+        {
+            let ft = tap(ui, field, "rename_field_tap");
+            if ft.clicked() {
+                app.open_ime_rename();
+            }
+            draw_custom_field(ui, fr, &app.rename_text, tr("Chat name…", "اسم المحادثة…"), rtl, field_active, c, tt, 16.0);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let hint = T(tr("Chat name…", "اسم المحادثة…"));
+            let mut ed = egui::TextEdit::singleline(&mut app.rename_text)
+                .frame(egui::Frame::NONE)
+                .hint_text(RichText::new(hint).font(reg(16.0)).color(c.muted))
+                .desired_width(f32::INFINITY)
+                .font(reg(16.0))
+                .text_color(c.text);
+            if rtl {
+                ed = ed.horizontal_align(egui::Align::RIGHT);
+            }
+            let er = ui.put(fr, ed);
+            if !app.kb_open {
+                app.open_ime_rename();
+            }
+            let _ = er;
+        }
+        // buttons
+        let bh = 42.0_f32;
+        let by = card.bottom() - 18.0 - bh;
+        let bw = (cw - 36.0 - 10.0) * 0.5;
+        let cancel_rect = Rect::from_min_size(Pos2::new(if rtl { card.left() + 18.0 } else { card.right() - 18.0 - bw }, by), Vec2::new(bw, bh));
+        let save_rect = Rect::from_min_size(Pos2::new(if rtl { card.left() + 18.0 + bw + 10.0 } else { card.right() - 18.0 - bw - 10.0 - bw }, by), Vec2::new(bw, bh));
+        let sr = tap(ui, save_rect, "rename_save");
+        p.rect_filled(save_rect, CornerRadius::same(21), if sr.is_pointer_button_down_on() { c.accent_soft } else { c.accent });
+        p.text(save_rect.center(), Align2::CENTER_CENTER, T(tr("Save", "حفظ")), medium(14.5), c.on_accent);
+        let cr = tap(ui, cancel_rect, "rename_cancel");
+        p.rect_filled(cancel_rect, CornerRadius::same(21), c.surf2);
+        p.rect_stroke(cancel_rect, CornerRadius::same(21), Stroke::new(1.0, c.border_hi), egui::StrokeKind::Inside);
+        p.text(cancel_rect.center(), Align2::CENTER_CENTER, T(tr("Cancel", "إلغاء")), medium(14.5), c.text);
+        if sr.clicked() {
+            app.finish_rename(true);
+        } else if cr.clicked() {
+            app.finish_rename(false);
+        } else {
+            let clicked = ui.input(|i| i.pointer.any_click());
+            let pos = ui.input(|i| i.pointer.interact_pos());
+            // ignore the very click that opened the dialog (it lands outside the card)
+            if clicked && app.rename_open_at.elapsed() > Duration::from_millis(180) && pos.map(|q| !card.contains(q)).unwrap_or(false) {
+                app.finish_rename(false);
             }
         }
     });
@@ -5166,6 +5783,11 @@ impl eframe::App for MobileApp {
         self.poll_events(ctx);
         self.poll_library(ctx);
         self.handle_widget_action(ctx);
+        // Android hardware/gesture Back arrives through winit as a BrowserBack key event: close the
+        // top-most dialog / sheet / viewer first and only minimize when nothing is open.
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::BrowserBack, pressed: true, .. }))) {
+            self.handle_back(ctx);
+        }
         self.handle_voice_events();
         self.sync_ime(ctx);
         let now = Instant::now();
@@ -5194,6 +5816,7 @@ impl eframe::App for MobileApp {
         draw_lib_viewer(self, ctx, screen);
         draw_sheet(self, ctx, screen, safe_bottom, kb_lift);
         draw_pin_overlay(self, ctx, screen);
+        draw_rename_dialog(self, ctx, screen, kb_lift);
         draw_toasts(self, ctx, screen, safe_bottom);
 
         // ---- frame pacing: paint only while something is actually moving ----

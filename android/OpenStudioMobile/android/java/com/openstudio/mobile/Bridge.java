@@ -438,6 +438,20 @@ public final class Bridge {
         wake();
     }
 
+    /** Hardware/gesture Back: Rust closes the top-most surface, or minimizes the app. */
+    public static void onBackPressed() {
+        setPendingAction("back");
+    }
+
+    /** Called from Rust when Back was pressed with nothing open: keep the app alive in the background. */
+    public static void minimizeApp() {
+        H.post(new Runnable() {
+            public void run() {
+                try { if (act != null) act.moveTaskToBack(true); } catch (Throwable t) {}
+            }
+        });
+    }
+
     /** Rust polls this once per frame (cheap static read). */
     public static String takePendingAction() {
         String a = pendingAction;
