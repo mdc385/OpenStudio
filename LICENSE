@@ -1,0 +1,42 @@
+OpenStudio License 1.0 — Free Use with Credit
+=============================================
+
+Copyright (c) 2026 mdc385 (Xoventic) <https://github.com/mdc385>
+Project: OpenStudio — https://github.com/mdc385/OpenStudio
+
+Author & creator: mdc385 (Xoventic).
+
+1. FREE USE
+   You may use, copy, modify, merge, publish, distribute, sublicense and/or sell copies of
+   this software and its source code, in full or in part, for personal or commercial
+   purposes, at no cost and without asking for permission. You may build your own apps or
+   products on top of it and keep them closed or open — that is entirely up to you.
+
+2. CREDIT THE AUTHOR (the only condition)
+   Every copy, public distribution, published modification or product that uses this
+   software (or a substantial part of it) must give clear credit to the original author:
+   "mdc385 (Xoventic)" — and where reasonable include a link to the original project:
+   https://github.com/mdc385/OpenStudio
+   You may not claim that you created the original OpenStudio project, nor remove or hide
+   this credit.
+
+3. INCLUDED COMPONENTS
+   The installer and the app download and/or bundle third-party components that keep their
+   own licenses and are not covered by this license:
+   - ComfyUI (GPL-3.0) — https://github.com/Comfy-Org/ComfyUI
+   - ComfyUI-GGUF (Apache-2.0) — https://github.com/city96/ComfyUI-GGUF
+   - Python, PyTorch, diffusers, accelerate, gguf and other packages installed by pip
+   - 7-Zip standalone console (7zr.exe, LGPL) — https://www.7-zip.org
+   - Inter, IBM Plex Sans Arabic, JetBrains Mono and Lucide fonts/icons (OFL / ISC)
+   The AI models are NOT part of this software: they are downloaded separately by the user
+   from their original publishers and are governed by their own model licenses.
+
+4. NO WARRANTY
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+   INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+   PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY CLAIM,
+   DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+   FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+5. BY INSTALLING OR USING OPENSTUDIO YOU AGREE TO THESE TERMS AND THE CREDIT CONDITION.

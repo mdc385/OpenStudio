@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Z-Image Turbo model icon - vectorized from z-image-turbo-icon.jpg -->
+  <defs>
+    <linearGradient id="zsl" gradientUnits="userSpaceOnUse" x1="183.3" y1="791.8" x2="429.1" y2="497.1">
+      <stop offset="0%" stop-color="#ff3a00"/>
+      <stop offset="18%" stop-color="#fc4a00"/>
+      <stop offset="34%" stop-color="#fd5e00"/>
+      <stop offset="48%" stop-color="#f55f00"/>
+      <stop offset="61%" stop-color="#bd4501"/>
+      <stop offset="75%" stop-color="#562001"/>
+      <stop offset="89%" stop-color="#120600"/>
+      <stop offset="100%" stop-color="#000000"/>
+    </linearGradient>
+    <clipPath id="zclip">
+      <path d="M 112 789.1 L 319.1 541.9 L 468.5 357.2 L 467.9 355.8 L 218.6 355.8 L 218.6 239 L 702.8 239.7 L 476.7 515.4 L 243.7 789.1 Z"/>
+    </clipPath>
+  </defs>
+  <rect width="1024" height="1024" rx="200" fill="#f2f2f3"/>
+  <path d="M 112 789.1 L 319.1 541.9 L 468.5 357.2 L 467.9 355.8 L 218.6 355.8 L 218.6 239 L 702.8 239.7 L 476.7 515.4 L 243.7 789.1 Z" fill="#000000"/>
+  <path d="M 312.3 789.1 L 520.8 537.8 L 651.2 375.5 L 738.8 330 L 912 234.9 L 682.5 512.7 L 547.3 672.3 L 844.8 673 L 844.8 789.1 Z" fill="#000000"/>
+  <g clip-path="url(#zclip)">
+    <rect x="101.8" y="479.4" width="312.4" height="326.0" fill="url(#zsl)"/>
+  </g>
+</svg>

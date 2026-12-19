@@ -1,0 +1,116 @@
+# OpenStudio
+
+**Local AI image studio for Windows + Android remote.** 100% Rust (egui/eframe + wgpu). Your images are generated on **your own PC** with local models — the phone is just the remote control over Wi‑Fi. No cloud, no accounts, no telemetry.
+
+Created & maintained by **mdc385 (Xoventic)** · [Free to use with credit](LICENSE)
+
+[![License: free use with credit](https://img.shields.io/badge/license-free%20use%20with%20credit-ffa94d)](#license)
+[![Windows](https://img.shields.io/badge/Windows%2010%2F11-x64-3b82f6)](#-download)
+[![Android](https://img.shields.io/badge/Android%208%2B-3ddc84)](#-download)
+[![Rust](https://img.shields.io/badge/Rust-100%25-b7410e)](#repository-layout)
+
+---
+
+## ✨ Features
+
+| | |
+|---|---|
+| 🖥️ **Windows app** | Borderless custom title bar, tabs, command palette (Ctrl+K), light/dark themes, full **English + العربية (RTL)** with IBM Plex Sans Arabic. |
+| 🎨 **3 great models** | **Z-Image-Turbo 6B** (fast · 8 steps), **Illustrious XL v17** (anime · 28 steps), **Sana-Sprint 0.6B** (ultra fast · 2 steps · 1024 px, via a local diffusers worker). |
+| 📦 **Runtimes & Models screen** | The installer ships only the app. Open the download button in the title bar → **one click** installs the runtime (ComfyUI + Python + PyTorch + diffusers + GGUF loader) and downloads any or all of the three models. Remove a model at any time to free space. Everything lives inside the app folder. |
+| 🖼️ **Local Library** | Every generated image is saved automatically in `Pictures\Library` with a sidecar JSON (prompt, model, size, seed, time). Justified gallery, viewer, prompt reuse, share, reveal in Explorer. |
+| 📱 **Android app** | Connects to your PC automatically on the same Wi‑Fi (UDP discovery + saved endpoint), shows **only the models your PC actually has installed** — download a model on the PC and it appears on the phone instantly. Native device keyboard, background generation with notification, full-screen viewer, share/download to `Pictures/Library`. |
+| 🔒 **NSFW lock** | Mark any image NSFW; locked images are hidden until you enter the secret code **385** (session unlock, also re-lock). Same on desktop, phone and in the gallery. |
+| 📊 **Model & System monitor** | Live CPU, GPU (load + temperature), RAM, VRAM, disk bars, current model + ComfyUI status, rolling model log (click the VRAM meter in the title bar). |
+| 🔌 **Power card** | Stop the servers & free GPU VRAM, or shut down the PC, straight from the title bar. |
+| 🔄 **Built-in updates** | Windows app checks GitHub Releases and offers an **Update** button right inside the app (downloads and runs the new installer). Android shows the available version in **Settings → Update** and opens the new APK download from the GitHub release. |
+| 🧹 **Clean installer & uninstaller** | Terms & license page → extract/install screen ("All done") → checkboxes for a Desktop shortcut and Launch. Uninstall from Windows *Apps & Features* or the app: choose **keep models & runtime** (reinstall reuses them instantly) or **remove everything**. `Pictures\Library` is never deleted. |
+| ⚡ **Smooth & fast** | 100% Rust on both ends; the Android client is event-driven (0 frames idle, 60 fps while animating, instant typing wake, cached thumbnails). |
+
+## 📥 Download
+
+Grab the latest builds from **[GitHub Releases](https://github.com/mdc385/OpenStudio/releases/latest)**:
+
+| Platform | File | Notes |
+|---|---|---|
+| Windows 10/11 x64 | `OpenStudio-Setup-1.0.0.exe` | Installer (≈25 MB). No admin rights needed — installs to `%LOCALAPPDATA%\Programs\OpenStudio`. |
+| Android 8+ | `OpenStudio-1.0.0.apk` | Signed APK (arm64-v8a phones + x86_64 emulator). |
+
+> **Models and runtimes are not bundled.** After installing the Windows app, press the **download icon** next to the VRAM meter in the title bar → **Runtimes & Models** → *Install* the runtime (~2 GB download) and *Download* the models you want (Z-Image-Turbo 9.8 GB, Illustrious XL 6.9 GB, Sana-Sprint 7.8 GB). Downloads are resumable and can be removed individually at any time. A CUDA/NVIDIA GPU with ~8 GB VRAM is recommended.
+
+## 🚀 Quick start
+
+1. **PC** — run `OpenStudio-Setup-1.0.0.exe`, accept the terms, pick Desktop shortcut / Launch, then in the app's **Runtimes & Models** screen install the runtime and download a model. The app automatically starts ComfyUI (and the SANA worker when needed) and opens the LAN server on `:8765`.
+2. **Phone** — install `OpenStudio-1.0.0.apk`. Open it: it finds the PC on the same Wi‑Fi automatically (or set the IP in *Settings → PC Connection*). The model chip in the composer lists only the models installed on your PC.
+3. Type a prompt and hit send — the image is generated on the PC, shown on the phone, and saved to the phone's own Library and to `Pictures\Library` on the PC.
+4. New versions appear in-app (Windows: **Runtimes & Models → Update**; Android: **Settings → Update**). You can also star/watch this repo on GitHub.
+
+## 📁 Repository layout
+
+```
+windows/
+  studio/              Windows app — Rust crate (src/main.rs, assets/fonts/icons/model icons)
+  installer/           Installer + uninstaller — Rust crate (License → Install → Done wizard)
+  sana_sprint_server.py  local diffusers worker for Sana-Sprint (127.0.0.1:8189)
+  README.md            Windows app, runtime & model details, build instructions
+android/
+  OpenStudioMobile/    Android app — Rust crate (src/lib.rs, JNI bridge, device IME)
+  build_apk.py         builds classes.dex, packages both ABIs, aligns & signs the APK
+  README.md            Android details, API, build instructions
+assets/                Shared source assets (app icons, fonts, model icons)
+docs/screenshots/      Screenshots used in this README
+LICENSE                OpenStudio License 1.0 — free use with credit
+```
+
+## 🛠️ Build from source
+
+Prerequisites: Rust (stable) and, for Android, the Android SDK/NDK 28 + JDK 17.
+
+```powershell
+# Windows app + installer
+cd windows\studio
+cargo build --release --bin OpenStudio
+..\..\dist\mkdir            # keep the built app where the installer embeds it from
+Copy-Item target\release\OpenStudio.exe ..\..\dist\OpenStudio.exe
+cd ..\installer
+cargo build --release       # -> OpenStudio-Setup.exe (embeds dist\OpenStudio.exe + the worker script)
+```
+
+```powershell
+# Android APK (arm64-v8a + x86_64)
+cd android\OpenStudioMobile
+$ndk = "D:\Android\sdk\ndk\28.2.13676358\toolchains\llvm\prebuilt\windows-x86_64\bin"
+$env:CC_aarch64_linux_android = "$ndk\aarch64-linux-android26-clang.cmd"; $env:AR_aarch64_linux_android = "$ndk\llvm-ar.exe"
+cargo build --release --lib --target aarch64-linux-android
+$env:CC_x86_64_linux_android = "$ndk\x86_64-linux-android26-clang.cmd"; $env:AR_x86_64_linux_android = "$ndk\llvm-ar.exe"
+cargo build --release --lib --target x86_64-linux-android
+cd ..
+python build_apk.py         # -> ..\dist\android\OpenStudio-<version>.apk
+```
+
+How everything is laid out at runtime (Windows): the app resolves **everything relative to `OpenStudio.exe`**, so the same binary runs from the installed location `%LOCALAPPDATA%\Programs\OpenStudio` or from a dev folder:
+
+```
+OpenStudio\
+  OpenStudio.exe             sana_sprint_server.py        uninstall.exe
+  runtimes\ComfyUI_windows_portable\   ComfyUI + Python + PyTorch (downloaded in-app)
+  models\                              the three models (ComfyUI layout + sana-sprint-0.6b)
+  data\                                settings.cfg, prompt_history.jsonl, conversations\, workspaces\, logs
+```
+
+Generated images always go to `%USERPROFILE%\Pictures\Library`.
+
+## 📱 Phone ⇄ PC protocol (LAN only)
+
+- UDP `45678`: `OPENSTUDIO_DISCOVER` → `{service:"openstudio", name, port, busy, version}`
+- `GET  /api/ping?code=…` → `{ok, busy, comfy_up, sana_ready, stopped, runtime, models:[…installed only…], sizes}`
+- `POST /api/generate {code, prompt, model, size}` → `{job}` · `409` busy · `503` runtime/model missing or servers stopped
+- `GET  /api/job?id=…&code=…` → live stage, progress, ETA, steps · `GET /api/image?id=…&code=…` → PNG · `POST /api/stop`
+
+## 📄 License
+
+[**OpenStudio License 1.0 — Free Use with Credit**](LICENSE): use, modify, redistribute and sell it freely (personal or commercial, open or closed source). The only condition: **credit the original author “mdc385 (Xoventic)”** (a link to this repo is appreciated). Bundled/downloaded third‑party pieces (ComfyUI, ComfyUI‑GGUF, Python/PyTorch/diffusers, 7‑Zip, fonts/icons, the AI models) keep their own licenses.
+
+## 👤 Author
+
+**mdc385 (Xoventic)** — creator, designer and developer of OpenStudio · [@mdc385](https://github.com/mdc385)

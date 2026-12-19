@@ -1,0 +1,96 @@
+# OpenStudio Mobile for Android — v1.0.0 (100% Rust + tiny JNI bridge)
+
+Android client for the **OpenStudio PC** desktop app. Images are generated on the PC's local models
+over Wi‑Fi (LAN only); the phone is the remote front-end and keeps a local library of everything you
+create. Created by **mdc385 (Xoventic)**.
+
+## Files
+- `OpenStudioMobile/` — Rust crate (`libopenstudio_mobile.so`): app in `src/lib.rs`, Android JNI bridge in
+  `src/abridge_android.rs` + `android/java/com/openstudio/mobile/Bridge.java`, `KeepAliveService.java`
+- `build_apk.py` — compiles Bridge.java with javac + d8 (`classes.dex`), links resources with aapt2,
+  packages both ABIs (arm64-v8a + x86_64), aligns and signs with apksigner
+  → `..\dist\android\OpenStudio-1.0.0.apk` (versionCode 7)
+- `debug.keystore` — local debug signing key (created automatically by `build_apk.py` if missing)
+
+## Features
+- **Opens straight into the app** — no passcode / lock screen (the LAN protocol still authenticates
+  with the built-in access code automatically).
+- **Automatic PC discovery** — remembers the last PC, probes it first on every reconnect, and falls
+  back to UDP discovery (`255.255.255.255`, the subnet broadcast `x.y.z.255`, emulator loopback and a
+  unicast probe to the saved IP). Three missed pings are tolerated; manual IP, *Find PC again* and
+  *Forget this PC* live in Settings.
+- **Models come from the PC** — `/api/ping` reports only the models installed on the PC (`models`
+  list). The composer chip and the model picker show exactly those models (with brand icons and
+  descriptions); download a new model in the PC app's **Runtimes & Models** screen and it appears on
+  the phone automatically. When the PC has no model yet, the app tells you where to download one.
+- **Default device keyboard (IME)** — a hidden native EditText is mirrored to the Rust UI; every
+  keystroke wakes the renderer instantly (`Bridge.nativeWake`, registered with `RegisterNatives`), the
+  composer follows the keyboard slide at 60 fps and sits exactly above it.
+- **True full-screen / immersive** with system bars hidden (swipe from an edge reveals them briefly).
+- **ChatGPT-inspired UI**: top bar, greeting + 3 smart prompt suggestions (personalized from your
+  prompt history), user bubbles, assistant thread with the dot-matrix loading card + live percent and
+  step/timer readout, rounded composer, sliding sidebar, bottom sheets, full-screen viewer.
+- **Background generation + notifications**: a foreground service keeps job polling alive when you
+  leave the app; a system notification announces the finished image (Android 13+ asks for notification
+  permission once). The image is saved in the app's library even if the app is in the background.
+- **Local Library**: every generated image is saved on the device (PNG + metadata), shown in a
+  justified gallery with real aspect ratios; viewer with prompt, model, *Use prompt* and *Delete*.
+- **Image viewer (chat + library)**: Download (saves the PNG to `Pictures/Library` on the phone) and
+  Share (Android share sheet) next to close.
+- **NSFW lock (secret code 385)**: mark any generated image NSFW from the image chip in chat or the
+  lock button in the library viewer. Locked images show a placeholder; enter **385** to unlock for
+  the session; *Lock NSFW* re-locks. Same behaviour on the PC.
+- **Dark + Light themes**, **English + العربية (RTL, IBM Plex Sans Arabic)**.
+- **Settings sheet**: theme, language, animations toggle, PC connection status/ping, *Find PC again*,
+  *Forget this PC*, manual IP connect, traffic stats, **Update**, **About**.
+- **Updates**: the app checks the latest release of `github.com/mdc385/OpenStudio` a few
+  seconds after launch (and on *Settings → Update*). When a newer version exists the Update button
+  turns accent-colored (`Update v1.0.x`), a toast announces it, and tapping it opens the GitHub
+  release APK download in the device browser for installation.
+
+## Performance (0.6.0+)
+- **Instant typing** — `Bridge.java` TextWatcher → `nativeWake` → `request_repaint()` on the next frame.
+- **Event-driven frame pacing** — idle screen = 0 frames (measured ~0.2 % CPU on the emulator); running
+  jobs animate at 60 fps; toasts fade at 30 fps; network updates only wake the UI when they change or
+  when a screen showing the ping is visible.
+- **Fast library** — thumbnails (384 px) are cached on disk as raw RGBA (`files/thumbs/*.rgba`,
+  validated against the PNG mtime), decoded by two worker threads that wake the UI when ready; the
+  library scan runs off the UI thread; newly generated images are written straight from the downloaded
+  PNG bytes (no re-encode) with the thumbnail pre-built.
+- **Memoised bidi / text wrapping / font handles** and NSFW state kept in memory instead of reading
+  the JSON sidecar every frame.
+- **Release profile tuned for speed** — `opt-level = 3` + thin LTO.
+- **Network**: manual connect / rediscover / forget wake the network thread within ~50 ms; jobs are
+  polled every 120–320 ms (adaptive); ping timeout 900 ms; job polling tolerates ~30 s of Wi‑Fi blips,
+  image downloads retry 5 times, a lost job (404) fails fast.
+
+## Install
+1. Keep **OpenStudio on the PC** open (LAN server on port `8765`, discovery UDP `45678`).
+2. Install `OpenStudio-1.0.0.apk` (`adb install -r …`).
+3. Phone and PC on the same Wi‑Fi. Open the app — it finds the PC and connects automatically.
+4. Models shown on the phone are exactly the models installed on the PC (PC → **Runtimes & Models**).
+
+## PC ↔ phone API (LAN, access-code protected)
+- `GET /api/ping?code=…` → `{ok, busy, comfy_up, sana_ready, stopped, runtime, models:[installed keys], sizes, version}`
+- `POST /api/generate {code, prompt, model, size}` → `{job}` or `409 {busy:true}` / `503 {error}` (runtime/model missing, servers stopped)
+- `GET /api/job?id=…&code=…`, `GET /api/image?id=…&code=…`, `POST /api/stop {code, id}`
+- UDP `45678`: `OPENSTUDIO_DISCOVER` → `{service:"openstudio", name, port, busy, version}`
+
+## Rebuild
+```powershell
+cd android\OpenStudioMobile
+$ndk = "D:\Android\sdk\ndk\28.2.13676358\toolchains\llvm\prebuilt\windows-x86_64\bin"
+$env:CC_aarch64_linux_android = "$ndk\aarch64-linux-android26-clang.cmd"
+$env:AR_aarch64_linux_android = "$ndk\llvm-ar.exe"
+cargo build --release --lib --target aarch64-linux-android
+$env:CC_x86_64_linux_android = "$ndk\x86_64-linux-android26-clang.cmd"
+$env:AR_x86_64_linux_android = "$ndk\llvm-ar.exe"
+cargo build --release --lib --target x86_64-linux-android
+cd ..
+python build_apk.py
+```
+Version lives in `OpenStudioMobile/src/lib.rs` (`APP_VERSION`) and `build_apk.py` (`VERSION`,
+`VERSION_CODE`). The release check compares the GitHub release tag (`vX.Y.Z`) with `APP_VERSION`.
+
+## License
+[OpenStudio License 1.0 — Free Use with Credit](../LICENSE). © 2026 mdc385 (Xoventic).

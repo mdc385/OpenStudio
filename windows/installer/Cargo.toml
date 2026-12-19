@@ -1,0 +1,23 @@
+[package]
+name = "openstudio-setup"
+version = "1.0.0"
+edition = "2021"
+
+[[bin]]
+name = "OpenStudio-Setup"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+# keep in sync with ../studio/Cargo.toml so dependency artefacts are shared when built with the
+# same CARGO_TARGET_DIR
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
+panic = "abort"

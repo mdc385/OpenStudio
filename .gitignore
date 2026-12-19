@@ -1,0 +1,24 @@
+# build output / local binaries
+/dist/
+/App/
+
+# Rust build caches
+windows/studio/target/
+windows/installer/target/
+android/OpenStudioMobile/target/
+
+# Android build intermediates
+android/OpenStudioMobile/android/classes/
+android/OpenStudioMobile/android/dex/
+android/OpenStudioMobile/android/build/
+android/OpenStudioMobile/android/aligned.apk
+android/OpenStudioMobile/android/base.apk
+android/OpenStudioMobile/android/unsigned.apk
+android/OpenStudioMobile/android/res.zip
+android/debug.keystore
+
+# OS / editor junk
+Thumbs.db
+.DS_Store
+*.log
+__pycache__/
