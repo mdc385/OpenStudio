@@ -26,7 +26,7 @@ include!("ai_assist.rs");
 // ------------------------------------------------------------------ constants
 const COMFY_URL: &str = "http://127.0.0.1:8188";
 /// Version shown in the UI, sent to the phone and compared with the latest GitHub release.
-const APP_VERSION: &str = "1.6.0";
+const APP_VERSION: &str = "1.7.0";
 const APP_AUTHOR: &str = "mdc385 (Xoventic)";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 

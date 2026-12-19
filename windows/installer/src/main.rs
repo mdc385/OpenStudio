@@ -23,7 +23,7 @@ use std::thread;
 use std::time::Duration;
 
 const APP_NAME: &str = "OpenStudio";
-const APP_VERSION: &str = "1.6.0";
+const APP_VERSION: &str = "1.7.0";
 const PUBLISHER: &str = "mdc385 (Xoventic)";
 const APP_EXE: &[u8] = include_bytes!("../../../dist/OpenStudio.exe");
 const WORKER_PY: &[u8] = include_bytes!("../../sana_sprint_server.py");

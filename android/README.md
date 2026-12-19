@@ -1,4 +1,4 @@
-# OpenStudio Mobile for Android — v1.6.0 (100% Rust + tiny JNI bridge)
+# OpenStudio Mobile for Android — v1.7.0 (100% Rust + tiny JNI bridge)
 
 Android client for the **OpenStudio PC** desktop app. Images are generated on the PC's local models
 over Wi‑Fi (LAN only); the phone is the remote front-end and keeps a local library of everything you
@@ -9,7 +9,7 @@ create. Created by **mdc385 (Xoventic)**.
   `src/abridge_android.rs` + `android/java/com/openstudio/mobile/Bridge.java`, `MainActivity.java` (NativeActivity subclass: routes Back to Rust), `KeepAliveService.java`, widgets (`Widgets.java`, `QuickWidgetProvider.java`, `RecentWidgetProvider.java`, `WidgetActionActivity.java`)
 - `build_apk.py` — compiles Bridge.java with javac + d8 (`classes.dex`), links resources with aapt2,
   packages both ABIs (arm64-v8a + x86_64), aligns and signs with apksigner
-  → `..\dist\android\OpenStudio-1.6.0.apk` (versionCode 14)
+  → `..\dist\android\OpenStudio-1.7.0.apk` (versionCode 15)
 - `debug.keystore` — local debug signing key (created automatically by `build_apk.py` if missing)
 
 ## Requirements
@@ -47,6 +47,9 @@ Two widgets (long-press the home screen → *Widgets* → *OpenStudio*):
   back to UDP discovery (`255.255.255.255`, the subnet broadcast `x.y.z.255`, emulator loopback and a
   unicast probe to the saved IP). Three missed pings are tolerated; manual IP, *Find PC again* and
   *Forget this PC* live in Settings.
+- **In-app update installer (1.7.0)** — the GitHub release check runs automatically (with a redirect fallback when the API is rate-limited). When a newer version exists a prominent card in Settings shows **Download & install**: the APK is downloaded into the app's private folder with a live progress bar and the system package installer is opened directly (no browser; needs *Install unknown apps* once, which the app takes you to). When up to date, the card simply shows a green *You're up to date* state.
+- **Keyboard & overlays** — tap outside the prompt to dismiss the keyboard; IME edits always resync with the native field; taps on sheets, pickers, menus or the viewer can never reach the prompt underneath.
+- **Settings / About sheets** — draggable top handle, no close button (drag down or tap outside), redesigned cards for connection, appearance, updates and about.
 - **Follow-up edits** — every image remembers its PC job id; your next message in the same chat is sent with `base` = that job, so asking *“make her hair red”* or *“remove the dress”* edits the previous picture on the PC (same seed, img2img) instead of starting from scratch. Works with the PC's Prompt Director when installed, and with built-in tag rules otherwise.
 - **Models come from the PC** — `/api/ping` reports only the models installed on the PC (`models`
   list). The composer chip and the model picker show exactly those models (with brand icons and
@@ -113,7 +116,7 @@ Two widgets (long-press the home screen → *Widgets* → *OpenStudio*):
 
 ## Install
 1. Keep **OpenStudio on the PC** open (LAN server on port `8765`, discovery UDP `45678`).
-2. Install `OpenStudio-1.6.0.apk` (`adb install -r …`).
+2. Install `OpenStudio-1.7.0.apk` (`adb install -r …`).
 3. Phone and PC on the same Wi‑Fi. Open the app — it finds the PC and connects automatically.
 4. Models shown on the phone are exactly the models installed on the PC (PC → **Runtimes & Models**).
 

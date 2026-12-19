@@ -52,6 +52,8 @@ mod abridge {
     pub fn start_voice(_lang: &str) {}
     pub fn stop_voice() {}
     pub fn take_action() -> String { String::new() }
+    pub fn install_apk(_path: &str) {}
+    pub fn take_install_event() -> Option<(i32, String)> { None }
     pub fn update_widget_status(_status: &str, _online: bool, _model: &str) {}
     pub fn refresh_widgets() {}
     pub fn minimize_app() {}
@@ -69,7 +71,7 @@ include!("prompt_algo.rs");
 const PASSCODE: &str = "385i22722939";
 const DEFAULT_PORT: u16 = 8765;
 const DISCOVERY_PORT: u16 = 45678;
-const APP_VERSION: &str = "1.6.0";
+const APP_VERSION: &str = "1.7.0";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 const DEVELOPER: &str = "Xoventic";
 
@@ -960,6 +962,16 @@ struct UpdInfo {
     page_url: String,
 }
 
+#[derive(Clone)]
+struct UpdDownload {
+    version: String,
+    active: bool,
+    done: u64,
+    total: u64,
+    path: Option<String>,
+    err: Option<String>,
+}
+
 enum Ev {
     Status { ip: Option<String>, online: bool, busy: bool, comfy_up: bool, latency_ms: Option<u32>, models: Vec<String> },
     Traffic { tx: u64, rx: u64 },
@@ -970,6 +982,9 @@ enum Ev {
     LibSaved { path: PathBuf, item: LibItem },
     Library(Vec<LibItem>),
     Update(Result<Option<UpdInfo>, String>),
+    UpdateProgress { version: String, done: u64, total: u64 },
+    UpdateDownloaded { version: String, path: String },
+    UpdateDownloadFailed { version: String, err: String },
     Suggestions(Vec<String>),
 }
 
@@ -1425,45 +1440,118 @@ fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
-/// Check the latest GitHub release of OpenStudio. When it is newer than this app, the result
-/// carries the APK download link from the release (opened in the browser on tap).
+/// Check the latest GitHub release of OpenStudio. Uses the GitHub API first and falls back to the
+/// public releases page redirect when the API is rate-limited, so the in-app updater always knows
+/// whether a newer version exists (and where to download the APK from).
 fn spawn_update_check(tx: Sender<Ev>, ctx: egui::Context) {
     thread::spawn(move || {
         let mut res: Result<Option<UpdInfo>, String> = Ok(None);
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(14)).build();
-        match agent
+        let mut version: Option<String> = None;
+        let mut apk_url: Option<String> = None;
+        let mut page_url = String::new();
+        let api_agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+        if let Ok(r) = api_agent
             .get(&format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest"))
             .set("User-Agent", "OpenStudio-Android")
             .set("Accept", "application/vnd.github+json")
             .call()
         {
-            Ok(r) => match r.into_json::<serde_json::Value>() {
-                Ok(v) => {
-                    let tag = v.get("tag_name").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    let version = tag.trim_start_matches(['v', 'V']).to_string();
-                    if is_newer(&version, APP_VERSION) {
-                        let mut apk_url = None;
-                        if let Some(arr) = v.get("assets").and_then(|x| x.as_array()) {
-                            for it in arr {
-                                let name = it.get("name").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
-                                if name.ends_with(".apk") {
-                                    apk_url = it.get("browser_download_url").and_then(|x| x.as_str()).map(|s| s.to_string());
-                                    break;
-                                }
+            if let Ok(v) = r.into_json::<serde_json::Value>() {
+                let tag = v.get("tag_name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if !tag.is_empty() {
+                    version = Some(tag.trim_start_matches(['v', 'V']).to_string());
+                    page_url = v.get("html_url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    if let Some(arr) = v.get("assets").and_then(|x| x.as_array()) {
+                        for it in arr {
+                            let name = it.get("name").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+                            if name.ends_with(".apk") {
+                                apk_url = it.get("browser_download_url").and_then(|x| x.as_str()).map(|s| s.to_string());
+                                break;
                             }
                         }
-                        res = Ok(Some(UpdInfo {
-                            version,
-                            apk_url,
-                            page_url: v.get("html_url").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                        }));
                     }
                 }
-                Err(e) => res = Err(e.to_string()),
-            },
-            Err(e) => res = Err(e.to_string()),
+            }
+        }
+        // fallback: https://github.com/<repo>/releases/latest redirects to /releases/tag/vX.Y.Z
+        if version.is_none() {
+            let nav = ureq::AgentBuilder::new().timeout(Duration::from_secs(12)).redirects(0).build();
+            let url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
+            let loc: Option<String> = match nav.get(&url).set("User-Agent", "OpenStudio-Android").call() {
+                Ok(r) => r.header("location").map(|s| s.to_string()),
+                Err(ureq::Error::Status(code, r)) if (300..400).contains(&code) => r.header("location").map(|s| s.to_string()),
+                _ => None,
+            };
+            if let Some(l) = loc {
+                if let Some(tag) = l.rsplit('/').next() {
+                    let tag = tag.split(['?', '#']).next().unwrap_or(tag).to_string();
+                    let ver = tag.trim_start_matches(['v', 'V']).to_string();
+                    if !ver.is_empty() && ver.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                        version = Some(ver.clone());
+                        page_url = format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}");
+                        apk_url = Some(format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/OpenStudio-{ver}.apk"));
+                    }
+                }
+            }
+        }
+        match version {
+            Some(version) => {
+                if is_newer(&version, APP_VERSION) {
+                    res = Ok(Some(UpdInfo { version, apk_url, page_url }));
+                }
+            }
+            None => res = Err("could not reach GitHub releases".to_string()),
         }
         let _ = tx.send(Ev::Update(res));
+        ctx.request_repaint();
+    });
+}
+
+/// Download the release APK into <app files>/updates and report progress through Ev events.
+fn spawn_update_download(tx: Sender<Ev>, ctx: egui::Context, url: String, version: String) {
+    thread::spawn(move || {
+        use std::io::Write as _;
+        let res: Result<String, String> = (|| {
+            let dir = data_dir().join("updates");
+            std::fs::create_dir_all(&dir).map_err(|e| format!("updates folder: {e}"))?;
+            let dest = dir.join(format!("OpenStudio-{version}.apk"));
+            let part = dir.join(format!("OpenStudio-{version}.apk.part"));
+            let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(20)).timeout_read(Duration::from_secs(120)).build();
+            let resp = agent.get(&url).set("User-Agent", "OpenStudio-Android").call().map_err(|e| format!("download failed: {e}"))?;
+            let total = resp.header("Content-Length").and_then(|h| h.parse::<u64>().ok()).unwrap_or(0);
+            let mut rd = resp.into_reader();
+            let mut f = std::fs::File::create(&part).map_err(|e| format!("cannot write update: {e}"))?;
+            let mut buf = [0u8; 32768];
+            let mut done = 0u64;
+            let mut last = Instant::now() - Duration::from_secs(1);
+            loop {
+                let n = rd.read(&mut buf).map_err(|e| format!("download interrupted: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                f.write_all(&buf[..n]).map_err(|e| format!("disk write failed: {e}"))?;
+                done += n as u64;
+                if last.elapsed().as_millis() > 80 {
+                    last = Instant::now();
+                    let _ = tx.send(Ev::UpdateProgress { version: version.clone(), done, total });
+                    ctx.request_repaint();
+                }
+            }
+            drop(f);
+            if done < 100_000 {
+                return Err("the download was empty".into());
+            }
+            std::fs::rename(&part, &dest).map_err(|e| format!("finalise update: {e}"))?;
+            Ok(dest.to_string_lossy().to_string())
+        })();
+        match res {
+            Ok(path) => {
+                let _ = tx.send(Ev::UpdateDownloaded { version, path });
+            }
+            Err(err) => {
+                let _ = tx.send(Ev::UpdateDownloadFailed { version, err });
+            }
+        }
         ctx.request_repaint();
     });
 }
@@ -1527,6 +1615,14 @@ pub struct MobileApp {
     upd_checked: bool,
     upd_latest: Option<UpdInfo>,
     upd_err: Option<String>,
+    upd_dl: Option<UpdDownload>,
+    upd_install_note: Option<String>,
+    sidebar_was_open: bool,
+    sheet_drag: f32,
+    sheet_drag_start: Option<(f32, f32)>,
+    sheet_drag_id: SheetKind,
+    kb_zero_since: Option<Instant>,
+    kb_hide_at: Option<(Instant, u8)>,
     voice: u8, // 0 idle, 1 listening / starting, 2 finishing
     voice_partial: String,
     voice_t0: Instant,
@@ -1688,6 +1784,14 @@ impl MobileApp {
             upd_checked: false,
             upd_latest: None,
             upd_err: None,
+            upd_dl: None,
+            upd_install_note: None,
+            sidebar_was_open: false,
+            sheet_drag: 0.0,
+            sheet_drag_start: None,
+            sheet_drag_id: SheetKind::None,
+            kb_zero_since: None,
+            kb_hide_at: None,
             voice: 0,
             voice_partial: String::new(),
             voice_t0: Instant::now(),
@@ -1948,6 +2052,9 @@ impl MobileApp {
             self.sidebar_open = false;
             self.chat_menu = None;
             self.chat_menu_confirm = false;
+        } else if self.field_menu {
+            self.field_menu = false;
+            self.field_menu_rect = None;
         } else if self.kb_open || self.kb_target_ip || self.kb_target_rename {
             self.close_ime();
         } else {
@@ -1962,7 +2069,7 @@ impl MobileApp {
         self.chat_menu = None;
         self.chat_menu_confirm = false;
         self.close_ime();
-        if !self.upd_checking && (!self.upd_checked || self.upd_err.is_some()) {
+        if !self.upd_checking {
             self.upd_checking = true;
             self.upd_manual = false;
             spawn_update_check(self.tx.clone(), ctx.clone());
@@ -2074,7 +2181,6 @@ impl MobileApp {
         LIGHT.store(light, Ordering::Relaxed);
         setup_style(ctx);
         self.save_settings();
-        self.toast(if light { msg("Light theme on", "تم تفعيل الوضع الفاتح") } else { msg("Dark theme on", "تم تفعيل الوضع الداكن") });
     }
     fn set_language(&mut self, arabic: bool) {
         self.settings.arabic = arabic;
@@ -2084,7 +2190,6 @@ impl MobileApp {
         }
         self.refresh_suggestions_async();
         self.save_settings();
-        self.toast(if arabic { "تم تفعيل العربية".to_string() } else { "Language: English".to_string() });
     }
     fn set_animations(&mut self, on: bool) {
         self.settings.animations = on;
@@ -2103,6 +2208,8 @@ impl MobileApp {
             self.field_press = None;
             self.field_long_at = None;
             self.field_dragging = false;
+            self.kb_zero_since = None;
+            self.kb_hide_at = Some((Instant::now(), 0));
             abridge::hide_keyboard();
         }
     }
@@ -2143,7 +2250,7 @@ impl MobileApp {
         let _ = ctx;
         #[cfg(target_os = "android")]
         {
-            if self.locked && self.kb_open {
+            if self.locked && (self.kb_open || self.kb_target_ip || self.kb_target_rename) {
                 self.close_ime();
             }
             if self.sheet != SheetKind::Settings && self.kb_target_ip {
@@ -2154,15 +2261,57 @@ impl MobileApp {
             }
             let evs = abridge::take_ime_events();
             if !(self.kb_open || self.kb_target_ip || self.kb_target_rename) {
-                // keyboard closed: no JNI round-trips at all on the 60 fps frames of a running job
-                self.ime_dp = 0.0;
-                return;
+                if evs.is_empty() || self.locked {
+                    // keyboard closed: no JNI round-trips at all on the 60 fps frames of a running job
+                    self.ime_dp = 0.0;
+                    // the IME occasionally ignores the first hide request: retry a few times
+                    if let Some((t0, tries)) = self.kb_hide_at {
+                        if t0.elapsed().as_millis() > 160 {
+                            if tries < 5 && abridge::ime_height_dp() > 1.0 {
+                                abridge::hide_keyboard();
+                                self.kb_hide_at = Some((Instant::now(), tries + 1));
+                            } else {
+                                self.kb_hide_at = None;
+                            }
+                        }
+                    }
+                    return;
+                }
+                // the native field is still attached and the user is editing: adopt the edits into
+                // the composer (or rename dialog) instead of dropping them
+                self.kb_open = true;
+                self.kb_target_rename = self.rename_open;
+                self.kb_target_ip = false;
+                self.kb_anim_until = Some(Instant::now() + Duration::from_millis(250));
+                self.kb_zero_since = None;
             }
             if self.last_immersive.elapsed().as_millis() > 650 {
                 self.last_immersive = Instant::now();
                 abridge::ensure_immersive();
             }
             self.ime_dp = abridge::ime_height_dp();
+            // an IME can close itself (its down-arrow or the system Back): mirror that into Rust once
+            // the open animation finished so the next Back press minimizes instead of doing nothing
+            let now_k = Instant::now();
+            let open_anim_done = self.kb_anim_until.map(|t| now_k >= t).unwrap_or(true);
+            if self.kb_open && open_anim_done && self.ime_dp <= 1.0 {
+                let since = *self.kb_zero_since.get_or_insert(now_k);
+                if since.elapsed().as_millis() > 420 {
+                    self.kb_open = false;
+                    self.kb_target_ip = false;
+                    self.kb_target_rename = false;
+                    self.field_menu = false;
+                    self.field_menu_rect = None;
+                    self.field_press = None;
+                    self.field_long_at = None;
+                    self.field_dragging = false;
+                    self.kb_zero_since = None;
+                    self.kb_hide_at = None;
+                    return;
+                }
+            } else {
+                self.kb_zero_since = None;
+            }
             for ev in evs {
                 if ev.gen < self.ime_gen {
                     continue; // stale event from before the last Rust-side edit
@@ -2211,9 +2360,19 @@ impl MobileApp {
     }
 
     fn toast(&mut self, text: impl Into<String>) {
-        self.toasts.push(Toast { text: text.into(), born: Instant::now() });
-        if self.toasts.len() > 3 {
-            self.toasts.remove(0);
+        let text = text.into();
+        if text.trim().is_empty() {
+            return;
+        }
+        // the same message already on screen: refresh it instead of stacking duplicates
+        if let Some(last) = self.toasts.iter_mut().find(|t| t.text == text && t.born.elapsed().as_secs_f32() < 2.1) {
+            last.born = Instant::now();
+            return;
+        }
+        self.toasts.push(Toast { text, born: Instant::now() });
+        if self.toasts.len() > 2 {
+            let extra = self.toasts.len() - 2;
+            self.toasts.drain(0..extra);
         }
     }
 
@@ -2319,7 +2478,6 @@ impl MobileApp {
                 ch.title = new_title;
             }
             self.save_chats();
-            self.toast(msg("Chat renamed", "تمت إعادة تسمية المحادثة"));
         }
         self.rename_open = false;
         self.rename_text.clear();
@@ -2425,6 +2583,15 @@ impl MobileApp {
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "android")]
+        while let Some((code, msg)) = abridge::take_install_event() {
+            self.upd_install_note = Some(match code {
+                0 => "permission".to_string(),
+                1 => "installer".to_string(),
+                _ => format!("error: {msg}"),
+            });
+            ctx.request_repaint();
+        }
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 Ev::Status { ip, online, busy, comfy_up, latency_ms, models } => {
@@ -2508,35 +2675,48 @@ impl MobileApp {
                 Ev::Update(res) => {
                     self.upd_checking = false;
                     self.upd_checked = true;
-                    let manual = self.upd_manual;
+                    let _manual = self.upd_manual;
                     self.upd_manual = false;
                     match res {
                         Ok(Some(u)) => {
                             self.upd_err = None;
-                            if self.upd_latest.as_ref().map(|x| x.version != u.version).unwrap_or(true) {
-                                self.toast(if is_ar() {
-                                    format!("يتوفر تحديث v{} — الإعدادات ← تحديث", u.version)
-                                } else {
-                                    format!("OpenStudio v{} is available — Settings → Update", u.version)
-                                });
+                            if self.upd_dl.as_ref().map(|d| d.version != u.version).unwrap_or(false) {
+                                self.upd_dl = None;
+                                self.upd_install_note = None;
                             }
                             self.upd_latest = Some(u);
                         }
                         Ok(None) => {
                             self.upd_err = None;
                             self.upd_latest = None;
-                            if manual {
-                                self.toast(format!("{} v{APP_VERSION}", msg("OpenStudio is up to date", "OpenStudio محدَّث — أحدث إصدار")));
-                            }
+                            self.upd_dl = None;
+                            self.upd_install_note = None;
                         }
                         Err(e) => {
                             self.upd_err = Some(e);
                             self.upd_latest = None;
-                            if manual {
-                                self.toast(msg("Couldn't check for updates — check the internet connection", "تعذّر التحقق من التحديثات — تحقق من اتصال الإنترنت"));
-                            }
                         }
                     }
+                }
+                Ev::UpdateProgress { version, done, total } => {
+                    let dl = self.upd_dl.get_or_insert_with(|| UpdDownload { version: version.clone(), active: true, done: 0, total: 0, path: None, err: None });
+                    if dl.version == version {
+                        dl.done = done;
+                        if total > 0 {
+                            dl.total = total;
+                        }
+                        dl.active = dl.path.is_none();
+                        dl.err = None;
+                    }
+                }
+                Ev::UpdateDownloaded { version, path } => {
+                    self.upd_dl = Some(UpdDownload { version: version.clone(), active: false, done: 1, total: 1, path: Some(path.clone()), err: None });
+                    self.upd_install_note = Some("installing".into());
+                    abridge::install_apk(&path);
+                }
+                Ev::UpdateDownloadFailed { version, err } => {
+                    self.upd_dl = Some(UpdDownload { version, active: false, done: 0, total: 0, path: None, err: Some(err) });
+                    self.upd_install_note = None;
                 }
                 Ev::Suggestions(v) => {
                     self.suggestions = v;
@@ -3493,9 +3673,11 @@ impl MobileApp {
         let cur = if target_ip { self.ip_input.clone() } else { self.input.clone() };
         let n = utf16_len(&cur);
         let c = caret_u16.unwrap_or(n).min(n);
+        self.kb_zero_since = None;
+        self.kb_hide_at = None;
         self.ime_push_text(&cur, c, c);
         abridge::show_keyboard();
-        self.kb_anim_until = Some(Instant::now() + Duration::from_millis(620));
+        self.kb_anim_until = Some(Instant::now() + Duration::from_millis(700));
         if !target_ip {
             self.ip_focus = false;
         }
@@ -3518,9 +3700,11 @@ impl MobileApp {
         let cur = self.rename_text.clone();
         let n = utf16_len(&cur);
         let c = caret_u16.unwrap_or(n).min(n);
+        self.kb_zero_since = None;
+        self.kb_hide_at = None;
         self.ime_push_text(&cur, c, c);
         abridge::show_keyboard();
-        self.kb_anim_until = Some(Instant::now() + Duration::from_millis(620));
+        self.kb_anim_until = Some(Instant::now() + Duration::from_millis(700));
     }
 
     /// Replace the field text programmatically and push it (with the caret) to the native EditText.
@@ -3556,8 +3740,29 @@ fn handle_field_gestures(
     tgt: FieldTarget,
 ) {
     let ctx = ui.ctx().clone();
-    let _ = ui.interact(rect, ui.id().with(("field_gestures", tgt as u8)), Sense::click_and_drag());
+    let resp = ui.interact(rect.expand2(Vec2::new(0.0, 6.0)), ui.id().with(("field_gestures", tgt as u8)), Sense::click_and_drag());
     let line_h = 22.0_f32;
+    // A tap on ANY overlay (sheet, sidebar, viewer, rename dialog, chat menu, library, pin pad,
+    // selection menu) must never reach the text field underneath it: raw pointer handlers have to
+    // be disabled while a higher layer is on screen.
+    let overlay_open = app.sheet != SheetKind::None
+        || app.sidebar_open
+        || app.viewer.is_some()
+        || app.lib_viewer.is_some()
+        || app.pin_open
+        || app.chat_menu.is_some()
+        || app.library_open
+        || match tgt {
+            FieldTarget::Composer => app.rename_open || app.voice != 0,
+            FieldTarget::Rename => !app.rename_open,
+        };
+    if overlay_open {
+        app.field_press = None;
+        app.field_dragging = false;
+        app.field_moved_drag = false;
+        app.field_long_at = None;
+        return;
+    }
     let active_target = app.kb_open
         && match tgt {
             FieldTarget::Composer => !app.kb_target_ip && !app.kb_target_rename,
@@ -3573,6 +3778,9 @@ fn handle_field_gestures(
             i.pointer.interact_pos().or(i.pointer.latest_pos()),
         )
     });
+    // only a press that actually landed on this field (not on a button / menu drawn above it)
+    // starts a field gesture
+    let pressed_on_field = pressed_now && resp.is_pointer_button_down_on();
     let pos_to_char = |pos: Pos2| -> usize {
         if layout.lines.is_empty() {
             return 0;
@@ -3592,7 +3800,7 @@ fn handle_field_gestures(
         };
         layout.hit_char(ui, font, chars, li, rel_x).min(n)
     };
-    if pressed_now {
+    if pressed_on_field {
         if let Some(p) = ppos {
             if rect.contains(p) || rect.expand2(Vec2::new(0.0, 6.0)).contains(p) {
                 let c = pos_to_char(p);
@@ -4519,37 +4727,69 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
         return;
     }
 
-    // ---- connection pill (only when something needs attention; tap → settings) ----
+    // ---- connection card (only when something needs attention; tap → settings) ----
     let mut chat_top = top + topbar_h + 4.0;
-    let status: Option<(String, Color32, String)> = if !app.conn.online {
-        Some((msg("Searching for your PC on Wi-Fi…", "جارٍ البحث عن حاسوبك على الواي فاي…"), c.muted, IC_WIFI_OFF.into()))
+    let status: Option<(String, String, Color32, &'static str)> = if !app.conn.online {
+        Some((
+            msg("Searching for your PC on Wi-Fi…", "جارٍ البحث عن حاسوبك على الواي فاي…"),
+            msg("Keep OpenStudio open on the PC · tap to check the connection", "أبقِ OpenStudio مفتوحًا على الحاسوب · اضغط لمراجعة الاتصال"),
+            c.amber,
+            "wifi",
+        ))
     } else if !app.conn.comfy_up {
-        Some((msg("ComfyUI is loading on the PC…", "يتم تجهيز ComfyUI على الحاسوب…"), c.amber, IC_LOADER.into()))
+        Some((
+            msg("PC found · loading models…", "تم العثور على الحاسوب · تحميل النماذج…"),
+            format!("{}:{} · ComfyUI is starting on the PC", app.conn.ip, app.conn.port),
+            c.amber,
+            "load",
+        ))
     } else if app.conn.busy && app.pending.is_none() {
-        Some((msg("PC is busy with another job", "الحاسوب مشغول بمهمة أخرى"), c.amber, IC_LOADER.into()))
+        Some((
+            msg("PC is busy with another job", "الحاسوب مشغول بمهمة أخرى"),
+            msg("Tap to open the connection panel", "اضغط لفتح لوحة الاتصال"),
+            c.amber,
+            "load",
+        ))
     } else {
         None
     };
-    if let Some((txt, col, glyph)) = status {
-        let font = reg(12.5);
-        let tw = ui.fonts_mut(|f| f.layout_no_wrap(T(&txt), font.clone(), col).size().x);
-        let pill_w = tw + 42.0;
-        let pill = Rect::from_center_size(Pos2::new(screen.center().x, chat_top + 14.0), Vec2::new(pill_w, 28.0));
-        let presp = tap(ui, pill, "connpill");
-        p.rect_filled(pill, CornerRadius::same(14), c.surf);
-        p.rect_stroke(pill, CornerRadius::same(14), Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
-        let icon_pos = Pos2::new(if rtl { pill.right() - 16.0 } else { pill.left() + 16.0 }, pill.center().y);
-        if glyph == IC_LOADER || glyph == IC_WIFI_OFF {
-            let pulse = 0.5 + 0.5 * ((t * if glyph == IC_LOADER { 4.0 } else { 2.4 }).sin() as f32).abs();
-            paint_icon(&p, icon_pos, &glyph, 13.0, col.gamma_multiply(pulse));
+    if let Some((title, sub, col, kind)) = status {
+        let tf = medium(13.5);
+        let sf = reg(11.0);
+        let tw = ui.fonts_mut(|f| f.layout_no_wrap(T(&title), tf.clone(), c.text).size().x);
+        let sw = ui.fonts_mut(|f| f.layout_no_wrap(T(&sub), sf.clone(), c.muted).size().x);
+        let tw_max = tw.max(sw).min(w - 120.0);
+        let cw = tw_max + 92.0;
+        let card = Rect::from_center_size(Pos2::new(screen.center().x, chat_top + 24.0), Vec2::new(cw, 50.0));
+        let presp = tap(ui, card, "connpill");
+        p.rect_filled(card, CornerRadius::same(20), c.surf);
+        p.rect_stroke(card, CornerRadius::same(20), Stroke::new(1.0, if presp.hovered() { c.border_hi } else { c.border }), egui::StrokeKind::Inside);
+        let pulse = 0.55 + 0.45 * ((t * 2.8).sin() as f32).abs();
+        let ic = Pos2::new(if rtl { card.right() - 32.0 } else { card.left() + 32.0 }, card.center().y);
+        p.circle_filled(ic, 17.0, col.gamma_multiply(0.14));
+        if kind == "wifi" {
+            paint_wifi(&p, Pos2::new(ic.x, ic.y - 1.0), 9.0, col.gamma_multiply(pulse));
         } else {
-            paint_icon(&p, icon_pos, &glyph, 13.0, col);
+            paint_icon(&p, ic, IC_LOADER, 15.0, col.gamma_multiply(pulse));
         }
-        p.text(Pos2::new(if rtl { pill.right() - 28.0 } else { pill.left() + 28.0 }, pill.center().y), if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, T(&txt), font, col);
+        let tx = if rtl { ic.x - 26.0 } else { ic.x + 26.0 };
+        let tal = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+        let clip = if rtl {
+            Rect::from_min_max(Pos2::new(card.left() + 28.0, card.top() + 2.0), Pos2::new(tx, card.bottom() - 2.0))
+        } else {
+            Rect::from_min_max(Pos2::new(tx, card.top() + 2.0), Pos2::new(card.right() - 28.0, card.bottom() - 2.0))
+        };
+        let cp = p.with_clip_rect(clip);
+        cp.text(Pos2::new(tx, card.top() + 17.0), tal, T(&title), tf, c.text);
+        cp.text(Pos2::new(tx, card.top() + 35.0), tal, T(&sub), sf, c.muted);
+        let chx = if rtl { card.left() + 20.0 } else { card.right() - 20.0 };
+        let dir = if rtl { -1.0_f32 } else { 1.0_f32 };
+        p.line_segment([Pos2::new(chx - 2.5 * dir, card.center().y - 5.0), Pos2::new(chx + 2.5 * dir, card.center().y)], Stroke::new(1.6, c.muted));
+        p.line_segment([Pos2::new(chx + 2.5 * dir, card.center().y), Pos2::new(chx - 2.5 * dir, card.center().y + 5.0)], Stroke::new(1.6, c.muted));
         if presp.clicked() {
             app.open_settings(ui.ctx());
         }
-        chat_top += 34.0;
+        chat_top += 56.0;
     }
 
     // ---- layout (composer floats right above the system keyboard using its real height) ----
@@ -4559,6 +4799,28 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
     let box_h = composer_box_height(ui, app, w - 20.0, rtl);
     let comp_bottom = screen.bottom() - if kb_down { ime + 6.0 } else { safe_bottom };
     let comp_top = comp_bottom - box_h;
+    // tapping anywhere outside the composer dismisses the keyboard (and the selection menu with it)
+    if app.kb_open && !app.kb_target_ip && !app.kb_target_rename && !app.rename_open {
+        let pressed_out = ui.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .or(i.pointer.latest_pos())
+                    .map(|p| p.y < comp_top - 8.0 || p.y > comp_bottom + 2.0)
+                    .unwrap_or(false)
+        });
+        if pressed_out
+            && !app.field_menu
+            && app.sheet == SheetKind::None
+            && !app.sidebar_open
+            && app.viewer.is_none()
+            && app.lib_viewer.is_none()
+            && !app.pin_open
+            && app.chat_menu.is_none()
+        {
+            app.close_ime();
+        }
+    }
     let chat_rect = Rect::from_min_max(Pos2::new(screen.left(), chat_top), Pos2::new(screen.right(), comp_top - 2.0));
     let keyboard_open = kb_down || app.kb_open;
 
@@ -4692,9 +4954,7 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
                 if on {
                     app.viewer = None;
                     app.lib_viewer = None;
-                    app.toast(msg("Marked NSFW — locked in the library", "تم التعليم NSFW — أصبحت مقفلة في المكتبة"));
                 } else {
-                    app.toast(msg("NSFW mark removed", "تمت إزالة علامة NSFW"));
                 }
             }
         }
@@ -4922,6 +5182,8 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
 // ------------------------------------------------------------------ sidebar drawer (slides from left, or right in RTL)
 fn draw_sidebar(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_top: f32, safe_bottom: f32) {
     let k = anim_bool(ctx, "sidebar_k", app.sidebar_open, 0.24);
+    let fresh = app.sidebar_open && !app.sidebar_was_open;
+    app.sidebar_was_open = app.sidebar_open;
     if k <= 0.004 {
         return;
     }
@@ -4938,7 +5200,9 @@ fn draw_sidebar(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_top
         let origin = full.min;
         let p = ui.painter().clone();
         p.rect_filled(full, CornerRadius::same(0), Color32::from_black_alpha((150.0 * ek) as u8));
-        if ui.input(|i| i.pointer.any_click()) {
+        // backdrop tap closes the drawer — but never on the same click that just opened it (the
+        // panel starts fully off-screen, so the opening click would otherwise look "outside")
+        if !fresh && k > 0.45 && ui.input(|i| i.pointer.any_click()) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 let outside = if rtl { pos.x < origin.x + w - panel_w + ox } else { pos.x > origin.x + panel_w + ox };
                 if outside && pos.y > origin.y && pos.y < origin.y + h {
@@ -5321,256 +5585,507 @@ fn seg_button(ui: &mut egui::Ui, rect: Rect, label: &str, glyph: Option<&str>, s
     resp.clicked()
 }
 
+/// Tiny hand-drawn Wi-Fi glyph (three arcs + dot) so the connection cards never depend on extra icons.
+fn paint_wifi(p: &egui::Painter, center: Pos2, r: f32, col: Color32) {
+    for (rad, half) in [(r, 0.82_f32), (r * 0.66, 0.80), (r * 0.34, 0.74)] {
+        let mut pts: Vec<Pos2> = Vec::new();
+        for i in 0..=10 {
+            let a = -std::f32::consts::FRAC_PI_2 - half + 2.0 * half * i as f32 / 10.0;
+            pts.push(Pos2::new(center.x + rad * a.cos(), center.y + r * 0.30 + rad * a.sin()));
+        }
+        p.add(egui::Shape::line(pts, Stroke::new(1.9, col)));
+    }
+    p.circle_filled(Pos2::new(center.x, center.y + r * 0.64), 1.8, col);
+}
+
+fn fmt_mb_short(bytes: u64) -> String {
+    if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    }
+}
+
 fn draw_settings_sheet(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_bottom: f32, ek: f32, ime: f32) {
     let c = pal();
     let rtl = is_ar();
     let light = LIGHT.load(Ordering::Relaxed);
     let w = screen.width();
-    let h = screen.height();
-    let sheet_h = 640.0_f32.min(h - 60.0);
-    let oy = (1.0 - ek) * sheet_h;
+    let sheet = sheet_geom(app, SheetKind::Settings, screen, ek, ime);
+    if sheet.height() < 120.0 {
+        return;
+    }
+    let t = ctx.input(|i| i.time);
     egui::Area::new(egui::Id::new("sheet_settings")).order(egui::Order::Foreground).fixed_pos(Pos2::ZERO).show(ctx, |ui| {
         let (full, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-        let origin = full.min;
         let p = ui.painter().clone();
-        p.rect_filled(full, CornerRadius::same(0), Color32::from_black_alpha((140.0 * ek) as u8));
-        let mut top = origin.y + h - sheet_h + oy;
-        if ime > 12.0 {
-            // keep the manual-IP field visible above the soft keyboard
-            top = (top - ime).max(origin.y + 8.0);
-        }
-        let sheet = Rect::from_min_max(Pos2::new(origin.x, top), Pos2::new(origin.x + w, top + sheet_h));
-        p.rect_filled(sheet, CornerRadius::same(26), c.surf);
-        p.rect_stroke(sheet, CornerRadius::same(26), Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
-        p.rect_filled(Rect::from_center_size(Pos2::new(sheet.center().x, sheet.top() + 10.0), Vec2::new(38.0, 4.0)), CornerRadius::same(2), c.border_hi);
-        let x0 = sheet.left() + 18.0;
-        let xr = sheet.right() - 18.0;
-        let iw = w - 36.0;
-        // header
-        p.text(Pos2::new(if rtl { xr - 36.0 } else { x0 }, sheet.top() + 38.0), if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, T(tr("Settings", "الإعدادات")), medium(20.0), c.text);
-        let xc = if rtl { sheet.left() + 28.0 } else { sheet.right() - 28.0 };
-        let close_rect = Rect::from_center_size(Pos2::new(xc, sheet.top() + 38.0), Vec2::splat(38.0));
-        if icon_btn(ui, close_rect, IC_X, 18.0, c.muted, true, c).clicked() {
-            app.sheet = SheetKind::None;
-        }
+        p.rect_filled(full, CornerRadius::same(0), Color32::from_black_alpha((150.0 * ek) as u8));
+        p.rect_filled(sheet, CornerRadius::same(30), c.surf);
+        p.rect_stroke(sheet, CornerRadius::same(30), Stroke::new(1.0, c.border_hi), egui::StrokeKind::Inside);
+        // grab handle + centred title (no close button: drag the handle down or tap outside)
+        p.rect_filled(Rect::from_center_size(Pos2::new(sheet.center().x, sheet.top() + 11.0), Vec2::new(42.0, 4.0)), CornerRadius::same(2), c.border_hi);
+        p.text(Pos2::new(sheet.center().x, sheet.top() + 36.0), Align2::CENTER_CENTER, T(tr("Settings", "الإعدادات")), medium(19.0), c.text);
+        let content = Rect::from_min_max(
+            Pos2::new(sheet.left(), sheet.top() + 56.0),
+            Pos2::new(sheet.right(), (sheet.bottom() - safe_bottom.min(14.0) - 2.0).max(sheet.top() + 100.0)),
+        );
+        let iw = (w - 38.0).max(220.0);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+            ui.set_clip_rect(content);
+            egui::ScrollArea::vertical().id_salt("settings_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 12.0;
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(iw);
+                        ui.add_space(2.0);
+                        let alloc = |ui: &mut egui::Ui, hgt: f32| -> Rect {
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(iw, hgt), Sense::hover());
+                            r
+                        };
 
-        // ---- appearance ----
-        let mut y = sheet.top() + 74.0;
-        p.text(Pos2::new(if rtl { xr } else { x0 }, y), if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, T(tr("APPEARANCE", "المظهر")), reg(12.0), c.dim);
-        let half = (iw - 8.0) / 2.0;
-        for (i, (label_en, label_ar, glyph)) in [("Dark", "داكن", IC_MOON), ("Light", "فاتح", IC_SUN)].iter().enumerate() {
-            let col = if rtl { 1 - i } else { i };
-            let r = Rect::from_min_size(Pos2::new(x0 + col as f32 * (half + 8.0), y + 12.0), Vec2::new(half, 42.0));
-            let sel = if i == 0 { !light } else { light };
-            if seg_button(ui, r, tr(label_en, label_ar), Some(glyph), sel, ("seg_theme", i), c) {
-                app.set_theme(ctx, i == 1);
-            }
-        }
-        y += 82.0;
-        // ---- language ----
-        p.text(Pos2::new(if rtl { xr } else { x0 }, y), if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, T(tr("LANGUAGE", "اللغة")), reg(12.0), c.dim);
-        for (i, (label, glyph)) in [("English", IC_GLOBE), ("العربية", IC_GLOBE)].iter().enumerate() {
-            // keep English on the left and العربية on the right in both writing directions
-            let col = i;
-            let r = Rect::from_min_size(Pos2::new(x0 + col as f32 * (half + 8.0), y + 12.0), Vec2::new(half, 42.0));
-            let sel = if i == 0 { !is_ar() } else { is_ar() };
-            if seg_button(ui, r, label, Some(glyph), sel, ("seg_lang", i), c) {
-                app.set_language(i == 1);
-            }
-        }
-        y += 82.0;
-        // ---- behaviour ----
-        p.text(Pos2::new(if rtl { xr } else { x0 }, y), if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, T(tr("BEHAVIOUR", "السلوك")), reg(12.0), c.dim);
-        let row = Rect::from_min_size(Pos2::new(x0, y + 10.0), Vec2::new(iw, 48.0));
-        p.rect_filled(row, CornerRadius::same(14), c.surf2.gamma_multiply(0.6));
-        p.rect_stroke(row, CornerRadius::same(14), Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
-        if rtl {
-            p.text(Pos2::new(row.right() - 14.0, row.center().y), Align2::RIGHT_CENTER, T(tr("Animations", "الحركات والانتقالات")), reg(14.5), c.text);
-        } else {
-            p.text(Pos2::new(row.left() + 14.0, row.center().y), Align2::LEFT_CENTER, "Animations", reg(14.5), c.text);
-        }
-        // toggle placed at the opposite side
-        let tg_rect = Rect::from_center_size(Pos2::new(if rtl { row.left() + 37.0 } else { row.right() - 37.0 }, row.center().y), Vec2::new(46.0, 26.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(tg_rect), |ui| {
-            ui.set_clip_rect(tg_rect.expand(4.0));
-            if toggle_switch(ui, app.settings.animations, c, "toggle_anim").clicked() {
-                let v = !app.settings.animations;
-                app.set_animations(v);
-            }
-        });
-        y += 78.0;
-        // ---- PC connection ----
-        p.text(Pos2::new(if rtl { xr } else { x0 }, y), if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, T(tr("PC CONNECTION · WI-FI ONLY", "الاتصال بالحاسوب · واي فاي فقط")), reg(12.0), c.dim);
-        let card = Rect::from_min_size(Pos2::new(x0, y + 12.0), Vec2::new(iw, 52.0));
-        p.rect_filled(card, CornerRadius::same(14), c.surf2.gamma_multiply(0.6));
-        p.rect_stroke(card, CornerRadius::same(14), Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
-        let (dot_col, line1): (Color32, String) = if app.conn.online {
-            let lat = app.conn.latency_ms.map(|m| format!(" · {m} ms")).unwrap_or_default();
-            (if app.conn.busy || !app.conn.comfy_up { c.amber } else { c.green }, format!("{} · {}:{}{lat}", tr("Connected", "متصل"), app.conn.ip, app.conn.port))
-        } else {
-            (c.dim, msg("Not connected — searching on Wi-Fi…", "غير متصل — جارٍ البحث على الواي فاي…"))
-        };
-        let pulse = 0.75 + 0.25 * ((ui.input(|i| i.time) * 2.4).sin() as f32);
-        if rtl {
-            p.circle_filled(Pos2::new(card.right() - 18.0, card.center().y), 4.5, dot_col.gamma_multiply(pulse));
-            p.text(Pos2::new(card.right() - 30.0, card.center().y), Align2::RIGHT_CENTER, T(&line1), medium(13.5), c.text);
-        } else {
-            p.circle_filled(Pos2::new(card.left() + 18.0, card.center().y), 4.5, dot_col.gamma_multiply(pulse));
-            p.text(Pos2::new(card.left() + 30.0, card.center().y), Align2::LEFT_CENTER, line1, medium(13.5), c.text);
-        }
-        // action chips: rediscover / forget
-        let by = card.bottom() + 8.0;
-        let bw = (iw - 8.0) / 2.0;
-        let act1 = Rect::from_min_size(Pos2::new(if rtl { x0 + bw + 8.0 } else { x0 }, by), Vec2::new(bw, 38.0));
-        let act2 = Rect::from_min_size(Pos2::new(if rtl { x0 } else { x0 + bw + 8.0 }, by), Vec2::new(bw, 38.0));
-        for (rect, id, glyph, label, is_forget) in [
-            (act1, "btn_rediscover", IC_REFRESH_CCW, tr("Find PC again", "إعادة البحث"), false),
-            (act2, "btn_forget", IC_TRASH, tr("Forget this PC", "نسيان هذا الحاسوب"), true),
-        ] {
-            let r = tap(ui, rect, id);
-            p.rect_filled(rect, CornerRadius::same(19), if r.hovered() { c.surf3 } else { c.surf2 });
-            let txt = T(label);
-            let font = reg(13.0);
-            let tw = ui.fonts_mut(|f| f.layout_no_wrap(txt.clone(), font.clone(), c.text).size().x);
-            let total = tw + 20.0;
-            let sx = rect.center().x - total * 0.5;
-            paint_icon(&p, Pos2::new(sx + 7.0, rect.center().y), glyph, 13.5, if is_forget { c.muted } else { c.accent });
-            p.text(Pos2::new(sx + 20.0, rect.center().y), Align2::LEFT_CENTER, txt, font, c.text);
-            if r.clicked() {
-                if is_forget {
-                    if let Ok(mut cmd) = net_cmd().lock() {
-                        cmd.forget = true;
-                    }
-                    app.conn = Conn::default();
-                    app.ip_input.clear();
-                    if app.kb_open && app.kb_target_ip {
-                        app.ime_sel_start = 0;
-                        app.ime_sel_end = 0;
-                        app.ime_push_text("", 0, 0);
-                    }
-                    app.toast(msg("PC forgotten — searching again…", "تم نسيان الحاسوب — جارٍ البحث من جديد…"));
-                } else if let Ok(mut cmd) = net_cmd().lock() {
-                    cmd.rediscover = true;
-                    app.toast(msg("Looking for your PC on Wi-Fi…", "جارٍ البحث عن حاسوبك على الواي فاي…"));
-                }
-            }
-        }
-        // manual IP row
-        let iy = by + 46.0;
-        let input_w = iw - 96.0;
-        let field = Rect::from_min_size(Pos2::new(x0, iy), Vec2::new(input_w, 40.0));
-        p.rect_filled(field, CornerRadius::same(12), c.bg);
-        p.rect_stroke(field, CornerRadius::same(12), Stroke::new(1.0, c.border_hi), egui::StrokeKind::Inside);
-        let fr = field.shrink2(Vec2::new(12.0, 8.0));
-        #[cfg(target_os = "android")]
-        {
-            let ft = tap(ui, field, "ip_field_tap");
-            if ft.clicked() {
-                app.open_ime(true);
-            }
-            let tt = ui.input(|i| i.time);
-            draw_custom_field(ui, fr, &app.ip_input, "192.168.1.20", rtl, app.kb_open && app.kb_target_ip, c, tt, 14.0);
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let te = egui::TextEdit::singleline(&mut app.ip_input)
-                .frame(egui::Frame::NONE)
-                .hint_text(RichText::new("192.168.1.20").font(reg(14.0)).color(c.dim))
-                .desired_width(f32::INFINITY)
-                .font(reg(14.0))
-                .text_color(c.text);
-            let te = if rtl { te.horizontal_align(egui::Align::RIGHT) } else { te };
-            let te_resp = ui.put(fr, te);
-            if app.ip_focus {
-                te_resp.request_focus();
-                app.ip_focus = false;
-            }
-        }
-        let connect_rect = Rect::from_min_size(Pos2::new(x0 + input_w + 8.0, iy), Vec2::new(88.0, 40.0));
-        let cr = tap(ui, connect_rect, "btn_connect");
-        p.rect_filled(connect_rect, CornerRadius::same(12), if cr.hovered() { c.accent } else { c.accent_bg });
-        p.rect_stroke(connect_rect, CornerRadius::same(12), Stroke::new(1.0, c.accent_soft), egui::StrokeKind::Inside);
-        p.text(connect_rect.center(), Align2::CENTER_CENTER, T(tr("Connect", "اتصل")), medium(13.5), if cr.hovered() { c.on_accent } else { c.accent });
-        if cr.clicked() {
-            app.connect_ip(ctx);
-            app.close_ime();
-        }
-        y = iy + 56.0;
-        // ---- traffic ----
-        p.text(Pos2::new(if rtl { xr } else { x0 }, y), if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, T(tr("TRAFFIC", "البيانات")), reg(12.0), c.dim);
-        let rx = fmt_bytes(app.conn.rx_bytes);
-        let tx = fmt_bytes(app.conn.tx_bytes);
-        let ping_txt = app.conn.latency_ms.map(|m| format!("{m} ms")).unwrap_or_else(|| "—".into());
-        let traffic = if is_ar() {
-            format!("استلام {rx} · إرسال {tx} · استجابة {ping_txt}")
-        } else {
-            format!("↓ {rx} received · ↑ {tx} sent · ping {ping_txt}")
-        };
-        p.text(Pos2::new(if rtl { xr } else { x0 }, y + 20.0), if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, T(&traffic), reg(13.0), c.muted);
-        // update + about buttons (side by side)
-        let half_w = (iw - 8.0) / 2.0;
-        let upd_rect = Rect::from_min_size(Pos2::new(if rtl { x0 + half_w + 8.0 } else { x0 }, y + 38.0), Vec2::new(half_w, 40.0));
-        let about_rect = Rect::from_min_size(Pos2::new(if rtl { x0 } else { x0 + half_w + 8.0 }, y + 38.0), Vec2::new(half_w, 40.0));
-        let has_update = app.upd_latest.is_some();
-        let no_update = app.upd_checked && !has_update && app.upd_err.is_none() && !app.upd_checking;
-        let ur = tap(ui, upd_rect, "btn_update");
-        p.rect_filled(upd_rect, CornerRadius::same(12), if has_update { c.accent_bg } else if ur.hovered() { c.surf3 } else { c.surf2.gamma_multiply(0.6) });
-        p.rect_stroke(upd_rect, CornerRadius::same(12), Stroke::new(1.0, if has_update { c.accent_soft } else { c.border }), egui::StrokeKind::Inside);
-        let upd_lbl = if let Some(u) = &app.upd_latest {
-            format!("{} v{}", tr("Update", "تحديث"), u.version)
-        } else if app.upd_checking {
-            tr("Checking…", "جارٍ التحقق…").to_string()
-        } else if no_update {
-            tr("No update", "لا يوجد تحديث").to_string()
-        } else {
-            tr("Update", "تحديث").to_string()
-        };
-        let ucol = if has_update { c.accent } else if no_update { c.green } else { c.text };
-        let (uicon, uicol) = if has_update {
-            (IC_DOWNLOAD, c.accent)
-        } else if no_update {
-            (IC_CHECK, c.green)
-        } else {
-            (IC_DOWNLOAD, c.muted)
-        };
-        paint_icon(&p, Pos2::new(if rtl { upd_rect.right() - 18.0 } else { upd_rect.left() + 18.0 }, upd_rect.center().y), uicon, 14.5, uicol);
-        p.text(Pos2::new(if rtl { upd_rect.right() - 32.0 } else { upd_rect.left() + 32.0 }, upd_rect.center().y), if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, T(&upd_lbl), medium(13.0), ucol);
-        if ur.clicked() {
-            if let Some(u) = app.upd_latest.clone() {
-                let url = u.apk_url.clone().unwrap_or_else(|| u.page_url.clone());
-                if !url.is_empty() {
-                    abridge::open_url(&url);
-                    app.toast(if is_ar() {
-                        format!("جارٍ فتح رابط تنزيل التحديث v{} في المتصفح…", u.version)
-                    } else {
-                        format!("Opening the GitHub release download for v{} in your browser…", u.version)
+                        // ============================== CONNECTION ==============================
+                        let card = alloc(ui, 190.0);
+                        p.rect_filled(card, CornerRadius::same(20), c.surf2);
+                        p.rect_stroke(card, CornerRadius::same(20), Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
+                        p.text(
+                            Pos2::new(if rtl { card.right() - 16.0 } else { card.left() + 16.0 }, card.top() + 18.0),
+                            if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
+                            T(tr("PC CONNECTION", "الاتصال بالحاسوب")),
+                            reg(11.0),
+                            c.dim,
+                        );
+                        let online = app.conn.online;
+                        let pulse = 0.55 + 0.45 * ((t * 3.0).sin() as f32).abs();
+                        let icon_c = Pos2::new(if rtl { card.right() - 38.0 } else { card.left() + 38.0 }, card.top() + 54.0);
+                        let tile = Rect::from_center_size(icon_c, Vec2::new(44.0, 44.0));
+                        p.rect_filled(tile, CornerRadius::same(14), if online { c.accent_bg } else { c.surf3 });
+                        paint_wifi(&p, Pos2::new(icon_c.x, icon_c.y + 1.0), 13.0, if online { c.accent } else { c.muted.gamma_multiply(pulse) });
+                        let tx = if rtl { icon_c.x - 32.0 } else { icon_c.x + 32.0 };
+                        let tal = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+                        let (title, subtitle, pill_txt, pill_col): (String, String, String, Color32) = if !online {
+                            (
+                                T(tr("Searching for your PC…", "جارٍ البحث عن حاسوبك…")),
+                                T(tr("Open OpenStudio on the PC and join the same Wi-Fi", "افتح OpenStudio على الحاسوب واتصل بنفس شبكة الواي فاي")),
+                                T(tr("Searching", "جارٍ البحث")),
+                                c.amber,
+                            )
+                        } else if !app.conn.comfy_up {
+                            (
+                                T(tr("PC found · loading models", "تم العثور على الحاسوب · تحميل النماذج")),
+                                format!("{}:{}", app.conn.ip, app.conn.port),
+                                T(tr("Loading", "جارٍ التحميل")),
+                                c.amber,
+                            )
+                        } else if app.conn.busy {
+                            (
+                                T(tr("PC connected · busy generating", "الحاسوب متصل · مشغول بالتوليد")),
+                                format!("{}:{}", app.conn.ip, app.conn.port),
+                                T(tr("Busy", "مشغول")),
+                                c.amber,
+                            )
+                        } else {
+                            let lat = app.conn.latency_ms.map(|m| format!(" · {m} ms")).unwrap_or_default();
+                            (
+                                T(tr("Connected to your PC", "متصل بحاسوبك")),
+                                format!("{}:{}{}", app.conn.ip, app.conn.port, lat),
+                                T(tr("Online", "متصل")),
+                                c.green,
+                            )
+                        };
+                        p.text(Pos2::new(tx, card.top() + 47.0), tal, title, medium(15.0), c.text);
+                        let sub_clip = if rtl {
+                            Rect::from_min_max(Pos2::new(card.left() + 78.0, card.top() + 26.0), Pos2::new(tx, card.top() + 78.0))
+                        } else {
+                            Rect::from_min_max(Pos2::new(tx, card.top() + 26.0), Pos2::new(card.right() - 78.0, card.top() + 78.0))
+                        };
+                        p.with_clip_rect(sub_clip).text(Pos2::new(tx, card.top() + 68.0), tal, subtitle, reg(11.5), c.muted);
+                        // status pill at the opposite top corner
+                        let pill_w = 86.0;
+                        let pill = Rect::from_min_size(
+                            Pos2::new(if rtl { card.left() + 12.0 } else { card.right() - 12.0 - pill_w }, card.top() + 26.0),
+                            Vec2::new(pill_w, 22.0),
+                        );
+                        p.rect_filled(pill, CornerRadius::same(11), c.surf3.gamma_multiply(0.75));
+                        p.circle_filled(Pos2::new(pill.left() + 13.0, pill.center().y), 3.4, pill_col.gamma_multiply(if online { 1.0 } else { pulse }));
+                        p.text(Pos2::new(pill.left() + 22.0, pill.center().y), Align2::LEFT_CENTER, pill_txt, reg(10.5), pill_col);
+                        // action buttons
+                        let bw = (iw - 24.0 - 8.0) / 2.0;
+                        let b1 = Rect::from_min_size(Pos2::new(card.left() + 12.0, card.top() + 92.0), Vec2::new(bw, 38.0));
+                        let b2 = Rect::from_min_size(Pos2::new(b1.right() + 8.0, card.top() + 92.0), Vec2::new(bw, 38.0));
+                        for (i, (br, glyph, label, id)) in [
+                            (b1, IC_REFRESH_CCW, T(tr("Find again", "ابحث مجددًا")), "set_find_pc"),
+                            (b2, IC_TRASH, T(tr("Forget PC", "انسَ الحاسوب")), "set_forget_pc"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let r = tap(ui, br, id);
+                            p.rect_filled(br, CornerRadius::same(12), if r.hovered() { c.surf3 } else { c.bg.gamma_multiply(0.55) });
+                            p.rect_stroke(br, CornerRadius::same(12), Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
+                            let f = medium(12.5);
+                            let tw = ui.fonts_mut(|fnt| fnt.layout_no_wrap(label.clone(), f.clone(), c.text).size().x);
+                            let total = tw + 22.0;
+                            let sx = br.center().x - total * 0.5;
+                            paint_icon(&p, Pos2::new(sx + 7.0, br.center().y), glyph, 13.5, if i == 0 { c.accent } else { c.muted });
+                            p.text(Pos2::new(sx + 20.0, br.center().y), Align2::LEFT_CENTER, label, f, c.text);
+                            if r.clicked() {
+                                if i == 0 {
+                                    if let Ok(mut cmd) = net_cmd().lock() {
+                                        cmd.rediscover = true;
+                                    }
+                                } else {
+                                    if let Ok(mut cmd) = net_cmd().lock() {
+                                        cmd.forget = true;
+                                    }
+                                    app.conn = Conn::default();
+                                    app.ip_input.clear();
+                                    if app.kb_open && app.kb_target_ip {
+                                        app.ime_sel_start = 0;
+                                        app.ime_sel_end = 0;
+                                        app.ime_push_text("", 0, 0);
+                                    }
+                                }
+                            }
+                        }
+                        // manual IP row
+                        let iy = card.top() + 138.0;
+                        let connect_w = 86.0;
+                        let field = Rect::from_min_size(Pos2::new(card.left() + 12.0, iy), Vec2::new(iw - 24.0 - connect_w - 8.0, 42.0));
+                        p.rect_filled(field, CornerRadius::same(13), c.bg);
+                        p.rect_stroke(field, CornerRadius::same(13), Stroke::new(1.0, if app.kb_open && app.kb_target_ip { c.accent_soft } else { c.border_hi }), egui::StrokeKind::Inside);
+                        let ip_active = app.kb_open && app.kb_target_ip;
+                        {
+                            let ft = tap(ui, field, "set_ip_field");
+                            if ft.clicked() && !ip_active {
+                                app.open_ime(true);
+                            }
+                        }
+                        draw_custom_field(
+                            ui,
+                            Rect::from_min_size(Pos2::new(field.left() + 12.0, field.top() + 10.0), Vec2::new(field.width() - 24.0, 22.0)),
+                            &app.ip_input,
+                            tr("PC IP address · e.g. 192.168.1.20", "عنوان IP للحاسوب · مثال 192.168.1.20"),
+                            rtl,
+                            ip_active,
+                            c,
+                            t,
+                            13.5,
+                        );
+                        let cbtn = Rect::from_min_size(Pos2::new(field.right() + 8.0, iy), Vec2::new(connect_w, 42.0));
+                        let cr = tap(ui, cbtn, "set_ip_connect");
+                        p.rect_filled(cbtn, CornerRadius::same(13), if cr.hovered() { c.accent } else { c.accent_bg });
+                        p.rect_stroke(cbtn, CornerRadius::same(13), Stroke::new(1.0, c.accent_soft), egui::StrokeKind::Inside);
+                        p.text(cbtn.center(), Align2::CENTER_CENTER, T(tr("Connect", "اتصل")), medium(13.0), if cr.hovered() { c.on_accent } else { c.accent });
+                        if cr.clicked() {
+                            app.connect_ip(ctx);
+                            app.close_ime();
+                        }
+
+                        // ============================== APPEARANCE ==============================
+                        let card = alloc(ui, 206.0);
+                        p.rect_filled(card, CornerRadius::same(20), c.surf2);
+                        p.rect_stroke(card, CornerRadius::same(20), Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
+                        p.text(
+                            Pos2::new(if rtl { card.right() - 16.0 } else { card.left() + 16.0 }, card.top() + 18.0),
+                            if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
+                            T(tr("APPEARANCE & LANGUAGE", "المظهر واللغة")),
+                            reg(11.0),
+                            c.dim,
+                        );
+                        let pad = 12.0;
+                        let half = (iw - 2.0 * pad - 8.0) / 2.0;
+                        // theme row
+                        let ty = card.top() + 32.0;
+                        for (i, (label_en, label_ar, glyph)) in [("Dark", "داكن", IC_MOON), ("Light", "فاتح", IC_SUN)].iter().enumerate() {
+                            let br = Rect::from_min_size(Pos2::new(card.left() + pad + i as f32 * (half + 8.0), ty), Vec2::new(half, 44.0));
+                            let sel = if i == 0 { !light } else { light };
+                            let r = tap(ui, br, ("set_theme_seg", i));
+                            p.rect_filled(br, CornerRadius::same(14), if sel { c.accent_bg } else if r.hovered() { c.surf3 } else { c.bg.gamma_multiply(0.55) });
+                            p.rect_stroke(br, CornerRadius::same(14), Stroke::new(1.0, if sel { c.accent_soft } else { c.border }), egui::StrokeKind::Inside);
+                            let lab = T(tr(label_en, label_ar));
+                            let f = medium(14.0);
+                            let tw = ui.fonts_mut(|fnt| fnt.layout_no_wrap(lab.clone(), f.clone(), c.text).size().x);
+                            let total = tw + 24.0;
+                            let sx = br.center().x - total * 0.5;
+                            paint_icon(&p, Pos2::new(sx + 8.0, br.center().y), glyph, 14.5, if sel { c.accent } else { c.muted });
+                            p.text(Pos2::new(sx + 24.0, br.center().y), Align2::LEFT_CENTER, lab, f, if sel { c.accent } else { c.text });
+                            if r.clicked() && !sel {
+                                app.set_theme(ctx, i == 1);
+                            }
+                        }
+                        // language row (English stays left, العربية right in both directions)
+                        let ly = ty + 52.0;
+                        for (i, (label, sel)) in [("English", !is_ar()), ("العربية", is_ar())].iter().enumerate() {
+                            let br = Rect::from_min_size(Pos2::new(card.left() + pad + i as f32 * (half + 8.0), ly), Vec2::new(half, 44.0));
+                            let r = tap(ui, br, ("set_lang_seg", i));
+                            p.rect_filled(br, CornerRadius::same(14), if *sel { c.accent_bg } else if r.hovered() { c.surf3 } else { c.bg.gamma_multiply(0.55) });
+                            p.rect_stroke(br, CornerRadius::same(14), Stroke::new(1.0, if *sel { c.accent_soft } else { c.border }), egui::StrokeKind::Inside);
+                            let lab = T(label);
+                            let f = medium(14.0);
+                            let tw = ui.fonts_mut(|fnt| fnt.layout_no_wrap(lab.clone(), f.clone(), c.text).size().x);
+                            let total = tw + 24.0;
+                            let sx = br.center().x - total * 0.5;
+                            paint_icon(&p, Pos2::new(sx + 8.0, br.center().y), IC_GLOBE, 14.5, if *sel { c.accent } else { c.muted });
+                            p.text(Pos2::new(sx + 24.0, br.center().y), Align2::LEFT_CENTER, lab, f, if *sel { c.accent } else { c.text });
+                            if r.clicked() && !*sel {
+                                app.set_language(i == 1);
+                            }
+                        }
+                        // animations row
+                        let ay = ly + 52.0;
+                        let arow = Rect::from_min_size(Pos2::new(card.left() + pad, ay), Vec2::new(iw - 2.0 * pad, 46.0));
+                        p.rect_filled(arow, CornerRadius::same(14), c.bg.gamma_multiply(0.55));
+                        let ax = if rtl { arow.right() - 14.0 } else { arow.left() + 14.0 };
+                        let aal = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+                        p.text(Pos2::new(ax, arow.center().y - 8.0), aal, T(tr("Animations", "الحركات والانتقالات")), medium(13.5), c.text);
+                        p.text(Pos2::new(ax, arow.center().y + 10.0), aal, T(tr("smooth transitions and motion", "انتقالات وحركة ناعمة")), reg(11.0), c.dim);
+                        let tg_rect = Rect::from_center_size(
+                            Pos2::new(if rtl { arow.left() + 13.0 + 23.0 } else { arow.right() - 13.0 - 23.0 }, arow.center().y),
+                            Vec2::new(46.0, 26.0),
+                        );
+                        let ar = tap(ui, tg_rect, "set_anim_toggle");
+                        let on = app.settings.animations;
+                        p.rect_filled(tg_rect, CornerRadius::same(13), if on { c.accent } else { c.surf3 });
+                        let knob_x = if on { tg_rect.right() - 13.0 } else { tg_rect.left() + 13.0 };
+                        p.circle_filled(Pos2::new(knob_x, tg_rect.center().y), 9.0, if light { Color32::WHITE } else { Color32::from_rgb(20, 20, 22) });
+                        if ar.clicked() {
+                            let v = !app.settings.animations;
+                            app.set_animations(v);
+                        }
+
+                        // ============================== SOFTWARE UPDATE ==============================
+                        let upd_state: u8 = if app.upd_latest.is_some() {
+                            1
+                        } else if app.upd_checking && !app.upd_checked {
+                            0
+                        } else if app.upd_err.is_some() {
+                            2
+                        } else {
+                            3
+                        };
+                        let dl = app.upd_dl.clone();
+                        let dl_active = dl.as_ref().map(|d| d.active).unwrap_or(false);
+                        let dl_path = dl.as_ref().and_then(|d| d.path.clone()).filter(|p| std::path::Path::new(p).is_file());
+                        let dl_err = dl.as_ref().and_then(|d| d.err.clone());
+                        let note = app.upd_install_note.clone().unwrap_or_default();
+                        let note_txt = if note == "permission" {
+                            Some(T(tr("Allow \"install unknown apps\" for OpenStudio, come back and tap Install.", "اسمح بتثبيت التطبيقات غير المعروفة لـ OpenStudio، ثم ارجع واضغط تثبيت.")))
+                        } else if note == "installer" || note == "installing" {
+                            Some(T(tr("Follow the system installer to finish updating.", "اتبع مثبّت النظام لإكمال التحديث.")))
+                        } else if let Some(rest) = note.strip_prefix("error: ") {
+                            Some(format!("{}: {}", tr("Installer error", "خطأ المثبّت"), rest))
+                        } else {
+                            None
+                        };
+                        let card_h = match upd_state {
+                            0 => 66.0,
+                            2 => 96.0,
+                            3 => 92.0,
+                            _ => {
+                                let mut h0 = 156.0;
+                                if dl_active {
+                                    h0 = 172.0;
+                                } else if dl_err.is_some() {
+                                    h0 = 186.0;
+                                } else if note_txt.is_some() {
+                                    h0 = 188.0;
+                                }
+                                h0
+                            }
+                        };
+                        let card = alloc(ui, card_h);
+                        let accent_card = upd_state == 1;
+                        p.rect_filled(card, CornerRadius::same(20), if accent_card { c.accent_bg } else { c.surf2 });
+                        p.rect_stroke(card, CornerRadius::same(20), Stroke::new(1.0, if accent_card { c.accent_soft } else { c.border }), egui::StrokeKind::Inside);
+                        p.text(
+                            Pos2::new(if rtl { card.right() - 16.0 } else { card.left() + 16.0 }, card.top() + 18.0),
+                            if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
+                            T(tr("SOFTWARE UPDATE", "تحديث البرنامج")),
+                            reg(11.0),
+                            if accent_card { c.accent } else { c.dim },
+                        );
+                        match upd_state {
+                            0 => {
+                                let pc = Pos2::new(if rtl { card.right() - 34.0 } else { card.left() + 34.0 }, card.top() + 40.0);
+                                let pulse = 0.55 + 0.45 * ((t * 4.0).sin() as f32).abs();
+                                paint_icon(&p, pc, IC_LOADER, 17.0, c.accent.gamma_multiply(pulse));
+                                p.text(
+                                    Pos2::new(if rtl { pc.x - 18.0 } else { pc.x + 18.0 }, pc.y),
+                                    if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
+                                    T(tr("Checking for updates…", "جارٍ التحقق من التحديثات…")),
+                                    medium(14.0),
+                                    c.text,
+                                );
+                            }
+                            2 => {
+                                let ec = Pos2::new(if rtl { card.right() - 34.0 } else { card.left() + 34.0 }, card.top() + 42.0);
+                                paint_icon(&p, ec, IC_ALERT, 17.0, c.amber);
+                                p.text(
+                                    Pos2::new(if rtl { ec.x - 18.0 } else { ec.x + 18.0 }, card.top() + 35.0),
+                                    if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
+                                    T(tr("Couldn't check for updates", "تعذّر التحقق من التحديثات")),
+                                    medium(14.0),
+                                    c.text,
+                                );
+                                let err_s = T(tr("Check your internet connection.", "تحقق من اتصال الإنترنت."));
+                                p.text(
+                                    Pos2::new(if rtl { ec.x - 18.0 } else { ec.x + 18.0 }, card.top() + 55.0),
+                                    if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
+                                    err_s,
+                                    reg(11.5),
+                                    c.muted,
+                                );
+                                let rw = 74.0;
+                                let rb = Rect::from_min_size(Pos2::new(if rtl { card.left() + 14.0 } else { card.right() - 14.0 - rw }, card.top() + 54.0), Vec2::new(rw, 30.0));
+                                let rr = tap(ui, rb, "set_upd_retry");
+                                p.rect_filled(rb, CornerRadius::same(15), if rr.hovered() { c.surf3 } else { c.surf });
+                                p.rect_stroke(rb, CornerRadius::same(15), Stroke::new(1.0, c.border_hi), egui::StrokeKind::Inside);
+                                p.text(rb.center(), Align2::CENTER_CENTER, T(tr("Retry", "إعادة")), medium(12.0), c.text);
+                                if rr.clicked() && !app.upd_checking {
+                                    app.upd_checking = true;
+                                    app.upd_manual = false;
+                                    spawn_update_check(app.tx.clone(), ctx.clone());
+                                }
+                            }
+                            3 => {
+                                let ic = Pos2::new(if rtl { card.right() - 36.0 } else { card.left() + 36.0 }, card.top() + 50.0);
+                                let irc = Rect::from_center_size(ic, Vec2::splat(36.0));
+                                p.circle_filled(ic, 18.0, c.green.gamma_multiply(0.16));
+                                paint_icon(&p, ic, IC_CHECK, 17.0, c.green);
+                                let tx = if rtl { ic.x - 28.0 } else { ic.x + 28.0 };
+                                let tal = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+                                p.text(Pos2::new(tx, card.top() + 42.0), tal, T(tr("You're up to date", "لديك أحدث إصدار")), medium(14.5), c.text);
+                                p.text(
+                                    Pos2::new(tx, card.top() + 62.0),
+                                    tal,
+                                    format!("{} v{} · {}", tr("OpenStudio", "OpenStudio"), APP_VERSION, tr("latest version", "أحدث إصدار")),
+                                    reg(11.5),
+                                    c.muted,
+                                );
+                                let _ = irc;
+                            }
+                            _ => {
+                                let u = app.upd_latest.clone().unwrap();
+                                let ic = Pos2::new(if rtl { card.right() - 36.0 } else { card.left() + 36.0 }, card.top() + 48.0);
+                                let irc = Rect::from_center_size(ic, Vec2::splat(38.0));
+                                p.rect_filled(irc, CornerRadius::same(13), c.accent.gamma_multiply(0.18));
+                                paint_icon(&p, ic, IC_DOWNLOAD, 17.0, c.accent);
+                                let tx = if rtl { ic.x - 28.0 } else { ic.x + 28.0 };
+                                let tal = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+                                p.text(Pos2::new(tx, card.top() + 38.0), tal, T(tr("Update available", "يتوفر تحديث")), medium(14.5), c.text);
+                                p.text(
+                                    Pos2::new(tx, card.top() + 57.0),
+                                    tal,
+                                    format!("v{} -> v{} · {} v{}", APP_VERSION, u.version, tr("OpenStudio", "OpenStudio"), u.version),
+                                    reg(11.5),
+                                    c.muted,
+                                );
+                                // version chip at the end side
+                                let chip_w = 62.0;
+                                let chip = Rect::from_min_size(Pos2::new(if rtl { card.left() + 14.0 } else { card.right() - 14.0 - chip_w }, card.top() + 26.0), Vec2::new(chip_w, 24.0));
+                                p.rect_filled(chip, CornerRadius::same(12), c.accent);
+                                p.text(chip.center(), Align2::CENTER_CENTER, format!("v{}", u.version), medium(11.5), c.on_accent);
+                                // action button
+                                let btn_r = Rect::from_min_size(Pos2::new(card.left() + 14.0, card.top() + 86.0), Vec2::new(iw - 28.0, 44.0));
+                                let btn_label = if dl_active {
+                                    T(tr("Downloading update…", "جارٍ تنزيل التحديث…"))
+                                } else if dl_path.is_some() {
+                                    T(tr("Install update", "تثبيت التحديث"))
+                                } else if dl_err.is_some() {
+                                    T(tr("Try download again", "إعادة التنزيل"))
+                                } else {
+                                    T(tr("Download & install", "تنزيل وتثبيت"))
+                                };
+                                let br = tap(ui, btn_r, "set_upd_action");
+                                let enabled = !dl_active;
+                                let bg = if !enabled { c.surf3 } else if br.hovered() { c.accent.gamma_multiply(0.88) } else { c.accent };
+                                p.rect_filled(btn_r, CornerRadius::same(22), bg);
+                                let fg = if enabled { c.on_accent } else { c.muted };
+                                let f = medium(14.0);
+                                let tw = ui.fonts_mut(|fnt| fnt.layout_no_wrap(btn_label.clone(), f.clone(), fg).size().x);
+                                let total = tw + 22.0;
+                                let sx = btn_r.center().x - total * 0.5;
+                                paint_icon(&p, Pos2::new(sx + 7.0, btn_r.center().y), if dl_active { IC_LOADER } else { IC_DOWNLOAD }, 15.0, fg);
+                                p.text(Pos2::new(sx + 22.0, btn_r.center().y), Align2::LEFT_CENTER, btn_label, f, fg);
+                                if dl_active {
+                                    let frac = dl.as_ref().map(|d| if d.total > 0 { (d.done as f32 / d.total as f32).clamp(0.0, 1.0) } else { 0.0 }).unwrap_or(0.0);
+                                    let bar = Rect::from_min_size(Pos2::new(card.left() + 16.0, card.top() + 138.0), Vec2::new(iw - 32.0, 6.0));
+                                    p.rect_filled(bar, CornerRadius::same(3), c.surf3);
+                                    let fill = Rect::from_min_size(bar.min, Vec2::new((bar.width() * frac).max(6.0), bar.height()));
+                                    p.rect_filled(fill, CornerRadius::same(3), c.accent);
+                                    let info = if let Some(d) = dl.as_ref() {
+                                        if d.total > 0 {
+                                            format!("{} / {} · {:.0}%", fmt_mb_short(d.done), fmt_mb_short(d.total), frac * 100.0)
+                                        } else {
+                                            fmt_mb_short(d.done)
+                                        }
+                                    } else {
+                                        String::new()
+                                    };
+                                    p.text(Pos2::new(card.center().x, card.top() + 156.0), Align2::CENTER_CENTER, info, reg(11.0), c.muted);
+                                } else if let Some(e) = &dl_err {
+                                    let msg = format!("{}: {}", tr("Download failed", "فشل التنزيل"), truncate_chars(e, 64));
+                                    p.text(Pos2::new(card.center().x, card.top() + 150.0), Align2::CENTER_CENTER, T(&msg), reg(11.0), c.red);
+                                } else if let Some(n) = &note_txt {
+                                    let lines = wrap_logical(ui, n, reg(11.0), iw - 40.0);
+                                    for (li, ln) in lines.iter().take(2).enumerate() {
+                                        p.text(Pos2::new(card.center().x, card.top() + 148.0 + li as f32 * 16.0), Align2::CENTER_CENTER, T(ln), reg(11.0), if note.starts_with("error") { c.red } else { c.amber });
+                                    }
+                                }
+                                if br.clicked() && !dl_active {
+                                    if let Some(pth) = &dl_path {
+                                        app.upd_install_note = Some("installing".into());
+                                        abridge::install_apk(pth);
+                                    } else if let Some(url) = u.apk_url.clone().or_else(|| if u.page_url.ends_with(".apk") { Some(u.page_url.clone()) } else { None }) {
+                                        app.upd_dl = Some(UpdDownload { version: u.version.clone(), active: true, done: 0, total: 0, path: None, err: None });
+                                        app.upd_install_note = None;
+                                        spawn_update_download(app.tx.clone(), ctx.clone(), url, u.version.clone());
+                                    } else {
+                                        app.upd_dl = Some(UpdDownload { version: u.version.clone(), active: false, done: 0, total: 0, path: None, err: Some("no APK asset in the release".into()) });
+                                    }
+                                }
+                            }
+                        }
+
+                        // ============================== ABOUT ROW ==============================
+                        let card = alloc(ui, 74.0);
+                        let r = tap(ui, card, "set_about_row");
+                        p.rect_filled(card, CornerRadius::same(20), if r.hovered() { c.surf3 } else { c.surf2 });
+                        p.rect_stroke(card, CornerRadius::same(20), Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
+                        let logo_c = Pos2::new(if rtl { card.right() - 38.0 } else { card.left() + 38.0 }, card.center().y);
+                        if let Some(tex) = &app.logo_tex {
+                            let img = egui::Image::new(egui::load::SizedTexture::new(tex.id(), Vec2::splat(40.0))).corner_radius(12);
+                            img.paint_at(ui, Rect::from_center_size(logo_c, Vec2::splat(40.0)));
+                        } else {
+                            p.rect_filled(Rect::from_center_size(logo_c, Vec2::splat(40.0)), CornerRadius::same(12), c.accent_bg);
+                            paint_icon(&p, logo_c, IC_SPARKLES, 18.0, c.accent);
+                        }
+                        let tx = if rtl { logo_c.x - 30.0 } else { logo_c.x + 30.0 };
+                        let tal = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+                        p.text(Pos2::new(tx, card.center().y - 10.0), tal, T(tr("About OpenStudio", "حول OpenStudio")), medium(15.0), c.text);
+                        p.text(
+                            Pos2::new(tx, card.center().y + 11.0),
+                            tal,
+                            T(&format!("{} {} · {}, {}", tr("Version", "الإصدار"), APP_VERSION, tr("by", "بواسطة"), "mdc385 (Xoventic)")),
+                            reg(11.5),
+                            c.muted,
+                        );
+                        let chx = if rtl { card.left() + 24.0 } else { card.right() - 24.0 };
+                        let dir = if rtl { -1.0_f32 } else { 1.0_f32 };
+                        p.line_segment([Pos2::new(chx - 3.0 * dir, card.center().y - 5.0), Pos2::new(chx + 2.0 * dir, card.center().y)], Stroke::new(1.6, c.muted));
+                        p.line_segment([Pos2::new(chx + 2.0 * dir, card.center().y), Pos2::new(chx - 3.0 * dir, card.center().y + 5.0)], Stroke::new(1.6, c.muted));
+                        if r.clicked() {
+                            app.sheet = SheetKind::About;
+                            app.sheet_drag = 0.0;
+                            app.sheet_drag_start = None;
+                        }
+                        ui.add_space(safe_bottom.min(14.0) + 10.0);
+                        let _ = light;
                     });
-                }
-            } else if app.upd_checking {
-                app.toast(msg("Checking for updates…", "جارٍ التحقق من التحديثات…"));
-            } else {
-                app.upd_checking = true;
-                app.upd_manual = true;
-                spawn_update_check(app.tx.clone(), ctx.clone());
-                app.toast(msg("Checking for updates…", "جارٍ التحقق من التحديثات…"));
-            }
-        }
-        let ar = tap(ui, about_rect, "btn_about");
-        p.rect_filled(about_rect, CornerRadius::same(12), if ar.hovered() { c.surf3 } else { c.surf2.gamma_multiply(0.6) });
-        p.rect_stroke(about_rect, CornerRadius::same(12), Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
-        if rtl {
-            paint_icon(&p, Pos2::new(about_rect.right() - 18.0, about_rect.center().y), IC_INFO, 14.5, c.accent);
-            p.text(Pos2::new(about_rect.right() - 32.0, about_rect.center().y), Align2::RIGHT_CENTER, T(tr("About", "حول")), medium(13.0), c.text);
-        } else {
-            paint_icon(&p, Pos2::new(about_rect.left() + 18.0, about_rect.center().y), IC_INFO, 14.5, c.accent);
-            p.text(Pos2::new(about_rect.left() + 32.0, about_rect.center().y), Align2::LEFT_CENTER, T(tr("About", "حول")), medium(13.0), c.text);
-        }
-        if ar.clicked() {
-            app.sheet = SheetKind::About;
-        }
-        let ver = T(&format!("OpenStudio {APP_VERSION} · {}", tr("Rust only · LAN only", "Rust فقط · شبكة محلية فقط")));
-        p.text(Pos2::new(sheet.center().x, sheet.bottom() - safe_bottom - 10.0), Align2::CENTER_CENTER, ver, reg(11.0), c.dim);
-        let _ = origin;
+                });
+            });
+        });
     });
 }
 
@@ -5596,122 +6111,83 @@ fn wrap_words(ui: &egui::Ui, text: &str, font: FontId, max_w: f32) -> Vec<String
 }
 
 fn draw_about_sheet(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_bottom: f32, ek: f32, ime: f32) {
+    let _ = ime;
     let c = pal();
     let rtl = is_ar();
     let w = screen.width();
-    let h = screen.height();
-    let sheet_h = 640.0_f32.min(h - 60.0);
-    let oy = (1.0 - ek) * sheet_h;
+    let sheet = sheet_geom(app, SheetKind::About, screen, ek, ime);
+    if sheet.height() < 120.0 {
+        return;
+    }
+    let cx = sheet.center().x;
     egui::Area::new(egui::Id::new("sheet_about")).order(egui::Order::Foreground).fixed_pos(Pos2::ZERO).show(ctx, |ui| {
         let (full, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-        let origin = full.min;
         let p = ui.painter().clone();
-        p.rect_filled(full, CornerRadius::same(0), Color32::from_black_alpha((140.0 * ek) as u8));
-        let mut top = origin.y + h - sheet_h + oy;
-        if ime > 12.0 {
-            top = (top - ime).max(origin.y + 8.0);
-        }
-        let sheet = Rect::from_min_max(Pos2::new(origin.x, top), Pos2::new(origin.x + w, top + sheet_h));
-        p.rect_filled(sheet, CornerRadius::same(26), c.surf);
-        p.rect_stroke(sheet, CornerRadius::same(26), Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
-        p.rect_filled(Rect::from_center_size(Pos2::new(sheet.center().x, sheet.top() + 10.0), Vec2::new(38.0, 4.0)), CornerRadius::same(2), c.border_hi);
-        let xc = if rtl { sheet.left() + 28.0 } else { sheet.right() - 28.0 };
-        let close_rect = Rect::from_center_size(Pos2::new(xc, sheet.top() + 38.0), Vec2::splat(38.0));
-        if icon_btn(ui, close_rect, IC_X, 18.0, c.muted, true, c).clicked() {
-            app.sheet = SheetKind::Settings;
-        }
-        let cx = sheet.center().x;
-        // logo
-        let logo_size = 70.0;
-        let logo_c = Pos2::new(cx, sheet.top() + 78.0);
+        p.rect_filled(full, CornerRadius::same(0), Color32::from_black_alpha((150.0 * ek) as u8));
+        p.rect_filled(sheet, CornerRadius::same(30), c.surf);
+        p.rect_stroke(sheet, CornerRadius::same(30), Stroke::new(1.0, c.border_hi), egui::StrokeKind::Inside);
+        // grab handle + title (no close button: drag the handle down or tap outside)
+        p.rect_filled(Rect::from_center_size(Pos2::new(cx, sheet.top() + 11.0), Vec2::new(42.0, 4.0)), CornerRadius::same(2), c.border_hi);
+        p.text(Pos2::new(cx, sheet.top() + 36.0), Align2::CENTER_CENTER, T(tr("About", "حول")), medium(19.0), c.text);
+
+        // logo + name + version
+        let logo_c = Pos2::new(cx, sheet.top() + 104.0);
+        let lr = Rect::from_center_size(logo_c, Vec2::splat(84.0));
         if let Some(tex) = &app.logo_tex {
-            let img = egui::Image::new(egui::load::SizedTexture::new(tex.id(), Vec2::splat(logo_size))).corner_radius(19);
-            img.paint_at(ui, Rect::from_center_size(logo_c, Vec2::splat(logo_size)));
-            p.rect_stroke(Rect::from_center_size(logo_c, Vec2::splat(logo_size)), CornerRadius::same(19), Stroke::new(1.0, c.border_hi), egui::StrokeKind::Outside);
-        }
-        let y_name = sheet.top() + 138.0;
-        p.text(Pos2::new(cx, y_name), Align2::CENTER_CENTER, "OpenStudio", medium(24.0), c.text);
-        p.text(Pos2::new(cx, y_name + 22.0), Align2::CENTER_CENTER, T(tr("Mobile beta · Rust", "نسخة الموبايل التجريبية · Rust")), reg(12.5), c.muted);
-        p.text(Pos2::new(cx, y_name + 39.0), Align2::CENTER_CENTER, format!("v{APP_VERSION}"), reg(11.5), c.dim);
-        // developer badge
-        let badge = Rect::from_center_size(Pos2::new(cx, sheet.top() + 210.0), Vec2::new(224.0, 38.0));
-        p.rect_filled(badge, CornerRadius::same(19), c.accent_bg);
-        p.rect_stroke(badge, CornerRadius::same(19), Stroke::new(1.0, c.accent_soft), egui::StrokeKind::Inside);
-        if is_ar() {
-            // draw the Arabic label and the Latin brand as two centred pieces so bidi never merges them
-            let f1 = medium(14.5);
-            let w1 = ui.fonts_mut(|f| f.layout_no_wrap("المطوّر".to_string(), f1.clone(), c.accent).size().x);
-            let w2 = ui.fonts_mut(|f| f.layout_no_wrap(DEVELOPER.to_string(), f1.clone(), c.accent).size().x);
-            let gap = 8.0;
-            let total = w1 + w2 + gap;
-            let sx = badge.center().x - total * 0.5;
-            p.text(Pos2::new(sx + total, badge.center().y), Align2::RIGHT_CENTER, "المطوّر", f1.clone(), c.accent);
-            p.text(Pos2::new(sx, badge.center().y), Align2::LEFT_CENTER, DEVELOPER, f1, c.accent);
+            let img = egui::Image::new(egui::load::SizedTexture::new(tex.id(), Vec2::splat(84.0))).corner_radius(22);
+            img.paint_at(ui, lr);
         } else {
-            p.text(badge.center(), Align2::CENTER_CENTER, format!("Developed by {DEVELOPER}"), medium(14.5), c.accent);
+            p.rect_filled(lr, CornerRadius::same(22), c.accent_bg);
+            paint_icon(&p, logo_c, IC_SPARKLES, 32.0, c.accent);
+        }
+        p.text(Pos2::new(cx, sheet.top() + 168.0), Align2::CENTER_CENTER, "OpenStudio", medium(26.0), c.text);
+        let ver = T(&format!("{} {} · {}", tr("Version", "الإصدار"), APP_VERSION, tr("Android", "أندرويد")));
+        p.text(Pos2::new(cx, sheet.top() + 192.0), Align2::CENTER_CENTER, ver, reg(12.5), c.muted);
+
+        // what the app is
+        let iw = (w - 44.0).max(200.0);
+        let x0 = sheet.left() + 22.0;
+        let desc = T(tr(
+            "OpenStudio is a local AI image studio for Windows with an Android remote. Your own PC generates the pictures with ComfyUI while your phone writes the prompts, picks the model and keeps the results — nothing is sent to the cloud.",
+            "OpenStudio هو استوديو صور محلي بالذكاء الاصطناعي للحاسوب مع تطبيق أندرويد للتحكم عن بُعد. حاسوبك يولّد الصور عبر ComfyUI بينما يكتب هاتفك الأوصاف ويختار النموذج ويحفظ النتائج — دون إرسال أي شيء إلى السحابة.",
+        ));
+        let dfont = reg(13.0);
+        let lines = wrap_logical(ui, &desc, dfont.clone(), iw - 34.0);
+        let desc_h = 30.0 + lines.len() as f32 * 19.5;
+        let dcard = Rect::from_min_size(Pos2::new(x0, sheet.top() + 214.0), Vec2::new(iw, desc_h));
+        p.rect_filled(dcard, CornerRadius::same(18), c.surf2);
+        p.rect_stroke(dcard, CornerRadius::same(18), Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
+        for (i, ln) in lines.iter().enumerate() {
+            let ly = dcard.top() + 18.0 + i as f32 * 19.5;
+            if rtl {
+                p.text(Pos2::new(dcard.right() - 17.0, ly), Align2::RIGHT_CENTER, T(ln), dfont.clone(), c.muted);
+            } else {
+                p.text(Pos2::new(dcard.left() + 17.0, ly), Align2::LEFT_CENTER, T(ln), dfont.clone(), c.muted);
+            }
         }
 
-        // info rows drawn with the painter (auto-wrapped, aligned for LTR/RTL)
-        let x0 = sheet.left() + 18.0;
-        let iw = w - 36.0;
-        type Row = (&'static str, String, String);
-        let rows: [Row; 5] = [
-            (
-                IC_CPU,
-                msg("Models", "النماذج"),
-                msg("Z-Image-Turbo 6B · Illustrious XL v17 · Sana-Sprint 0.6B — run on your PC.", "Z-Image-Turbo 6B · Illustrious XL v17 · Sana-Sprint 0.6B — تعمل على حاسوبك."),
-            ),
-            (
-                IC_LOCK,
-                msg("Private & local", "خصوصية ومحلية"),
-                msg("LAN only — talks directly to your own PC. Nothing goes to the cloud.", "شبكة محلية فقط — يتصل مباشرة بحاسوبك. لا شيء يذهب إلى السحابة."),
-            ),
-            (
-                IC_ZAP,
-                msg("Live progress", "تقدم مباشر"),
-                msg("Real-time steps and ETA streamed from ComfyUI.", "تقدم الخطوات والوقت المتبقي مباشرة من ComfyUI."),
-            ),
-            (
-                IC_GLOBE,
-                msg("Languages & themes", "اللغات والمظهر"),
-                msg("English & العربية (RTL) · IBM Plex Sans Arabic · dark/light.", "الإنجليزية والعربية (RTL) · خط IBM Plex Sans Arabic · داكن/فاتح."),
-            ),
-            (
-                IC_SPARKLES,
-                msg("Built with Rust", "مبني بـ Rust"),
-                msg("100% Rust · egui/eframe + wgpu · device keyboard · background jobs · no WebView.", "Rust بالكامل · egui/eframe + wgpu · كيبورد الجهاز · مهام بالخلفية · بدون WebView."),
-            ),
-        ];
-        let mut y = badge.bottom() + 14.0;
-        let body_font = reg(10.8);
-        let line_h = 15.0_f32;
-        let wrap_w = iw - 24.0;
-        for (glyph, title, body) in rows.iter() {
-            let lines = wrap_words(ui, body, body_font.clone(), wrap_w);
-            let row_h = 9.0 + 17.0 + 2.0 + lines.len() as f32 * line_h + 7.0;
-            let row = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(iw, row_h));
-            p.rect_filled(row, CornerRadius::same(14), c.surf2.gamma_multiply(0.55));
-            p.rect_stroke(row, CornerRadius::same(14), Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
-            let ty = row.top() + 9.0 + 8.5;
-            if rtl {
-                paint_icon(&p, Pos2::new(row.right() - 20.0, ty), glyph, 14.0, c.accent);
-                p.text(Pos2::new(row.right() - 34.0, ty), Align2::RIGHT_CENTER, T(title), medium(13.0), c.text);
-            } else {
-                paint_icon(&p, Pos2::new(row.left() + 20.0, ty), glyph, 14.0, c.accent);
-                p.text(Pos2::new(row.left() + 34.0, ty), Align2::LEFT_CENTER, T(title), medium(13.0), c.text);
-            }
-            for (li, line) in lines.iter().enumerate() {
-                let ly = row.top() + 9.0 + 17.0 + 2.0 + li as f32 * line_h + line_h * 0.5;
-                if rtl {
-                    p.text(Pos2::new(row.right() - 12.0, ly), Align2::RIGHT_CENTER, T(line), body_font.clone(), c.muted);
-                } else {
-                    p.text(Pos2::new(row.left() + 12.0, ly), Align2::LEFT_CENTER, T(line), body_font.clone(), c.muted);
-                }
-            }
-            y += row_h + 5.0;
-        }
-        let copy = T(&format!("© 2026 {DEVELOPER} · OpenStudio · {}", tr("all rights reserved", "جميع الحقوق محفوظة")));
-        p.text(Pos2::new(cx, sheet.bottom() - safe_bottom - 14.0), Align2::CENTER_CENTER, copy, reg(11.5), c.dim);
+        // creator
+        let ccard = Rect::from_min_size(Pos2::new(x0, dcard.bottom() + 14.0), Vec2::new(iw, 96.0));
+        p.rect_filled(ccard, CornerRadius::same(18), c.accent_bg);
+        p.rect_stroke(ccard, CornerRadius::same(18), Stroke::new(1.0, c.accent_soft), egui::StrokeKind::Inside);
+        p.text(Pos2::new(cx, ccard.top() + 22.0), Align2::CENTER_CENTER, T(tr("CREATED BY", "من إنشاء")), reg(10.5), c.dim);
+        p.text(Pos2::new(cx, ccard.top() + 47.0), Align2::CENTER_CENTER, "mdc385 (Xoventic)", medium(19.0), c.accent);
+        p.text(
+            Pos2::new(cx, ccard.top() + 72.0),
+            Align2::CENTER_CENTER,
+            T(tr("Designer & developer of OpenStudio", "مصمّم ومطوّر OpenStudio")),
+            reg(12.0),
+            c.muted,
+        );
+
+        // copyright
+        p.text(
+            Pos2::new(cx, sheet.bottom() - safe_bottom.min(18.0) - 18.0),
+            Align2::CENTER_CENTER,
+            "© 2026 mdc385 (Xoventic) · OpenStudio",
+            reg(11.0),
+            c.dim,
+        );
     });
 }
 
@@ -5724,29 +6200,35 @@ fn picker_sheet_h(app: &MobileApp) -> f32 {
     }
 }
 
-fn sheet_top_for(app: &MobileApp, kind: SheetKind, screen: Rect, ek: f32, ime: f32) -> f32 {
+fn sheet_full_h(kind: SheetKind, screen: Rect) -> f32 {
+    let h = screen.height();
     match kind {
-        SheetKind::Settings => {
-            let sheet_h = 640.0_f32.min(screen.height() - 60.0);
-            let mut top = screen.bottom() - sheet_h + (1.0 - ek) * sheet_h;
-            if ime > 12.0 {
-                top = (top - ime).max(screen.top() + 8.0);
-            }
-            top
-        }
-        SheetKind::About => {
-            let sheet_h = 640.0_f32.min(screen.height() - 60.0);
-            let mut top = screen.bottom() - sheet_h + (1.0 - ek) * sheet_h;
-            if ime > 12.0 {
-                top = (top - ime).max(screen.top() + 8.0);
-            }
-            top
-        }
-        _ => {
-            let hh = picker_sheet_h(app);
-            screen.bottom() - hh + (1.0 - ek) * hh
-        }
+        SheetKind::Settings | SheetKind::About => (h * 0.86).clamp(430.0, (h - 24.0).max(380.0)),
+        _ => 0.0,
     }
+}
+
+/// Sheet rectangle for the current animation / drag state. Settings & About slide up to ~86% of
+/// the screen and can be pulled further down by the handle at the top.
+fn sheet_geom(app: &MobileApp, kind: SheetKind, screen: Rect, ek: f32, ime: f32) -> Rect {
+    let full_h = match kind {
+        SheetKind::Picker => picker_sheet_h(app),
+        SheetKind::Settings | SheetKind::About => sheet_full_h(kind, screen),
+        SheetKind::None => 0.0,
+    };
+    let mut off = (1.0 - ek) * full_h;
+    if matches!(kind, SheetKind::Settings | SheetKind::About) {
+        off += app.sheet_drag.max(0.0);
+    }
+    let mut top = screen.bottom() - full_h + off;
+    if ime > 12.0 && kind == SheetKind::Settings {
+        top = (top - ime.min(full_h * 0.42)).max(screen.top() + 8.0);
+    }
+    Rect::from_min_max(Pos2::new(screen.left(), top), Pos2::new(screen.right(), top + full_h))
+}
+
+fn sheet_top_for(app: &MobileApp, kind: SheetKind, screen: Rect, ek: f32, ime: f32) -> f32 {
+    sheet_geom(app, kind, screen, ek, ime).top()
 }
 
 fn draw_sheet(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_bottom: f32, ime: f32) {
@@ -5756,6 +6238,11 @@ fn draw_sheet(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_botto
     let s = app.sheet;
     let fresh = s != app.last_sheet;
     app.last_sheet = s;
+    if app.sheet_drag_id != s {
+        app.sheet_drag = 0.0;
+        app.sheet_drag_start = None;
+        app.sheet_drag_id = s;
+    }
     let k = anim_bool(ctx, "sheet_k", s != SheetKind::None, 0.24);
     if k <= 0.004 {
         return;
@@ -5773,10 +6260,45 @@ fn draw_sheet(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_botto
             }
         }
     });
-    if !fresh && outside {
+    if !fresh && outside && app.sheet_drag_start.is_none() {
         app.sheet = SheetKind::None;
+        app.sheet_drag = 0.0;
+        app.sheet_drag_start = None;
         if app.kb_open || app.kb_target_ip {
             app.close_ime();
+        }
+    }
+    // Grab the small handle line at the top of Settings / About: drag it up/down to move the sheet,
+    // release past the threshold to close it (no close button needed).
+    if !fresh && matches!(s, SheetKind::Settings | SheetKind::About) {
+        let full_h = sheet_full_h(s, screen);
+        let base_top = sheet_geom(app, s, screen, ek, ime).top() - app.sheet_drag.max(0.0);
+        let grip = Rect::from_min_size(Pos2::new(screen.left(), base_top), Vec2::new(screen.width(), 52.0));
+        let (pressed, down, ppos) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.primary_down(), i.pointer.interact_pos().or(i.pointer.latest_pos())));
+        if pressed {
+            if let Some(p) = ppos {
+                if grip.contains(p) {
+                    app.sheet_drag_start = Some((p.y, app.sheet_drag));
+                }
+            }
+        }
+        if let Some((y0, off0)) = app.sheet_drag_start {
+            if down {
+                if let Some(p) = ppos {
+                    app.sheet_drag = (off0 + (p.y - y0)).clamp(0.0, full_h * 0.6);
+                }
+                ctx.request_repaint();
+            } else {
+                app.sheet_drag_start = None;
+                let dragged = app.sheet_drag;
+                if dragged > (full_h * 0.30).min(170.0) {
+                    app.sheet = SheetKind::None;
+                    if app.kb_open || app.kb_target_ip {
+                        app.close_ime();
+                    }
+                }
+                app.sheet_drag = 0.0;
+            }
         }
     }
     if app.sheet == SheetKind::None && k < 0.3 {
@@ -6092,42 +6614,73 @@ fn draw_rename_dialog(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, im
     });
 }
 
-fn draw_toasts(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_bottom: f32) {
+/// Compact, organized notifications: one or two small pills tucked under the status bar (never over
+/// the composer / keyboard), newest first, auto-dismiss in ~2 s, same message refreshes instead of stacking.
+fn draw_toasts(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_top: f32) {
+    if app.toasts.is_empty() {
+        return;
+    }
     let c = pal();
-    let mut i = 0usize;
     let now = Instant::now();
     let mut keep: Vec<bool> = vec![true; app.toasts.len()];
-    // keep toasts clear of the keyboard, keypad and bottom sheets
-    let lift = if app.locked {
-        150.0_f32
-    } else {
-        match app.sheet {
-            SheetKind::Settings => 640.0_f32.min(screen.height() - 60.0) + 8.0,
-            SheetKind::About => 640.0_f32.min(screen.height() - 60.0) + 8.0,
-            SheetKind::Picker => picker_sheet_h(app) + 8.0,
-            SheetKind::None => 0.0,
+    let live: Vec<usize> = (0..app.toasts.len()).filter(|&i| now.saturating_duration_since(app.toasts[i].born).as_secs_f32() <= 2.1).collect();
+    for i in 0..app.toasts.len() {
+        if !live.contains(&i) {
+            keep[i] = false;
         }
-    };
-    for (idx, toast) in app.toasts.iter().enumerate() {
+    }
+    // newest first, max 2 visible
+    let shown: Vec<usize> = live.iter().rev().take(2).cloned().collect();
+    let base_y = screen.top() + safe_top.max(14.0) + 22.0;
+    let font = medium(12.8);
+    for (rank, &idx) in shown.iter().enumerate() {
+        let toast = &app.toasts[idx];
         let age = now.saturating_duration_since(toast.born).as_secs_f32();
-        if age > 2.8 {
-            keep[idx] = false;
-            continue;
-        }
-        let kin = (age / 0.22).clamp(0.0, 1.0);
-        let kout = ((2.8 - age) / 0.35).clamp(0.0, 1.0);
+        let kin = (age / 0.18).clamp(0.0, 1.0);
+        let kout = ((2.1 - age) / 0.30).clamp(0.0, 1.0);
         let a = ease_out(kin) * kout;
-        let y = screen.height() + screen.top() as f32 - safe_bottom - 132.0 - lift - i as f32 * 42.0 + (1.0 - ease_out(kin)) * 14.0;
-        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new(("toast", idx))));
-        let font = reg(13.5);
-        let txt = T(&toast.text);
+        let max_w = (screen.width() - 84.0).max(120.0);
+        let mut txt = T(&toast.text);
+        if ctx.fonts_mut(|f| f.layout_no_wrap(txt.clone(), font.clone(), c.text).size().x) > max_w {
+            let mut n = txt.chars().count();
+            while n > 4 {
+                n -= 1;
+                let cut: String = txt.chars().take(n).collect();
+                let cand = format!("{}…", cut.trim_end());
+                if ctx.fonts_mut(|f| f.layout_no_wrap(cand.clone(), font.clone(), c.text).size().x) <= max_w {
+                    txt = cand;
+                    break;
+                }
+            }
+        }
         let tw = ctx.fonts_mut(|f| f.layout_no_wrap(txt.clone(), font.clone(), c.text).size().x);
-        let rect = Rect::from_center_size(Pos2::new(screen.center().x, y), Vec2::new(tw + 36.0, 34.0));
-        let bg = if LIGHT.load(Ordering::Relaxed) { Color32::from_rgba_unmultiplied(30, 30, 34, (235.0 * a) as u8) } else { Color32::from_rgba_unmultiplied(54, 54, 58, (235.0 * a) as u8) };
-        p.rect_filled(rect, CornerRadius::same(17), bg);
-        let fg = if LIGHT.load(Ordering::Relaxed) { Color32::WHITE } else { c.text };
-        p.text(rect.center(), Align2::CENTER_CENTER, txt, font, fg.gamma_multiply(a));
-        i += 1;
+        let y = base_y + rank as f32 * 44.0 - (1.0 - ease_out(kin)) * 10.0;
+        let rect = Rect::from_center_size(Pos2::new(screen.center().x, y), Vec2::new(tw + 52.0, 36.0));
+        let layer = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new(("toast", idx))));
+        let bg = if LIGHT.load(Ordering::Relaxed) {
+            Color32::from_rgba_unmultiplied(30, 30, 34, (240.0 * a) as u8)
+        } else {
+            Color32::from_rgba_unmultiplied(46, 46, 50, (242.0 * a) as u8)
+        };
+        layer.rect_filled(rect.translate(Vec2::new(0.0, 3.0)), CornerRadius::same(18), Color32::from_black_alpha((46.0 * a) as u8));
+        layer.rect_filled(rect, CornerRadius::same(18), bg);
+        layer.rect_stroke(
+            rect,
+            CornerRadius::same(18),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, (30.0 * a) as u8)),
+            egui::StrokeKind::Inside,
+        );
+        let rtl_t = is_ar();
+        let dot_x = if rtl_t { rect.right() - 17.0 } else { rect.left() + 17.0 };
+        layer.circle_filled(Pos2::new(dot_x, rect.center().y), 3.0, c.accent.gamma_multiply(a));
+        let tx = if rtl_t { rect.right() - 28.0 } else { rect.left() + 28.0 };
+        layer.text(
+            Pos2::new(tx, rect.center().y),
+            if rtl_t { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
+            txt,
+            font.clone(),
+            Color32::from_rgba_unmultiplied(246, 246, 248, (255.0 * a) as u8),
+        );
     }
     let mut j = 0;
     app.toasts.retain(|_| {
@@ -6600,12 +7153,10 @@ fn draw_lib_viewer(app: &mut MobileApp, ctx: &egui::Context, screen: Rect) {
         if lr.clicked() {
             app.set_image_nsfw(&item.path, !item.nsfw);
             if !item.nsfw {
-                app.toast(msg("Marked NSFW — locked in the library", "تم التعليم NSFW — أصبحت مقفلة في المكتبة"));
                 app.lib_viewer = None;
                 app.lib_delete_confirm = None;
                 return;
             } else {
-                app.toast(msg("NSFW mark removed", "تمت إزالة علامة NSFW"));
             }
         }
         let counter = format!("{} / {}", vi + 1, app.lib_items.len());
@@ -6716,7 +7267,6 @@ fn draw_lib_viewer(app: &mut MobileApp, ctx: &egui::Context, screen: Rect) {
                 app.lib_delete_confirm = None;
                 app.focus_composer = true;
                 app.close_ime();
-                app.toast(msg("Prompt placed in the chat box", "تم وضع الوصف في مربع الكتابة"));
             } else {
                 app.toast(msg("This image has no saved prompt", "لا يوجد وصف محفوظ لهذه الصورة"));
             }
@@ -6803,7 +7353,7 @@ impl eframe::App for MobileApp {
         draw_sheet(self, ctx, screen, safe_bottom, kb_lift);
         draw_pin_overlay(self, ctx, screen);
         draw_rename_dialog(self, ctx, screen, kb_lift);
-        draw_toasts(self, ctx, screen, safe_bottom);
+        draw_toasts(self, ctx, screen, safe_top);
 
         // ---- frame pacing: paint only while something is actually moving ----
         // egui animations (sidebar / sheets / overlays / appearing items) schedule their own frames

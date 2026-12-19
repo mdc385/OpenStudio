@@ -21,6 +21,7 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
+import java.io.File;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
@@ -193,43 +194,64 @@ public final class Bridge {
     // a delayed keystroke can never clobber a fresh programmatic change (send / clear / chips).
     /** kind 0 = text changed (text provided), kind 1 = selection changed. */
     public static native void nativeImeEvent(int gen, int kind, String text, int selStart, int selEnd);
+    private static final Object GEN_LOCK = new Object();
     private static volatile int rustGen = 0;
+    /** number of Rust pushes queued on the UI thread; user edits arriving while > 0 are ignored */
+    private static volatile int pendingOps = 0;
 
     private static void pushTextEvent() {
         try {
             if (edit == null) return;
+            int g;
+            synchronized (GEN_LOCK) {
+                if (pendingOps > 0) return;
+                g = rustGen;
+            }
             String t = edit.getText() == null ? "" : edit.getText().toString();
             int a = edit.getSelectionStart();
             int b = edit.getSelectionEnd();
             if (a < 0) a = t.length();
             if (b < 0) b = t.length();
-            nativeImeEvent(rustGen, 0, t, a, b);
+            nativeImeEvent(g, 0, t, a, b);
         } catch (Throwable t) {}
     }
 
     private static void pushSelectionEvent(int selStart, int selEnd) {
         try {
-            nativeImeEvent(rustGen, 1, "", selStart, selEnd);
+            int g;
+            synchronized (GEN_LOCK) {
+                if (pendingOps > 0) return;
+                g = rustGen;
+            }
+            nativeImeEvent(g, 1, "", selStart, selEnd);
         } catch (Throwable t) {}
     }
 
     /** Rust -> Java: replace the EditText content (and its selection) with a new generation. */
     public static void setTextFromRust(final String s, final int selStart, final int selEnd, final int gen) {
+        synchronized (GEN_LOCK) {
+            if (gen < rustGen) return;
+            rustGen = gen;
+            pendingOps++;
+        }
         H.post(new Runnable() {
             public void run() {
-                rustGen = gen;
-                if (edit == null) return;
                 try {
-                    settingFromRust = true;
-                    String cur = edit.getText() == null ? "" : edit.getText().toString();
-                    if (!cur.equals(s)) edit.setText(s);
-                    int n = edit.length();
-                    int a = Math.max(0, Math.min(selStart, n));
-                    int b = Math.max(0, Math.min(selEnd, n));
-                    if (edit.getSelectionStart() != a || edit.getSelectionEnd() != b) edit.setSelection(a, b);
-                } catch (Throwable t) {
+                    if (edit == null) return;
+                    try {
+                        settingFromRust = true;
+                        String cur = edit.getText() == null ? "" : edit.getText().toString();
+                        if (!cur.equals(s)) edit.setText(s);
+                        int n = edit.length();
+                        int a = Math.max(0, Math.min(selStart, n));
+                        int b = Math.max(0, Math.min(selEnd, n));
+                        if (edit.getSelectionStart() != a || edit.getSelectionEnd() != b) edit.setSelection(a, b);
+                    } catch (Throwable t) {
+                    } finally {
+                        settingFromRust = false;
+                    }
                 } finally {
-                    settingFromRust = false;
+                    synchronized (GEN_LOCK) { pendingOps = Math.max(0, pendingOps - 1); }
                 }
             }
         });
@@ -237,19 +259,27 @@ public final class Bridge {
 
     /** Rust -> Java: move the native selection / caret only (no setText, keeps IME composing alive). */
     public static void setSelectionFromRust(final int selStart, final int selEnd, final int gen) {
+        synchronized (GEN_LOCK) {
+            if (gen < rustGen) return;
+            rustGen = gen;
+            pendingOps++;
+        }
         H.post(new Runnable() {
             public void run() {
-                rustGen = gen;
-                if (edit == null) return;
                 try {
-                    settingFromRust = true;
-                    int n = edit.length();
-                    int a = Math.max(0, Math.min(selStart, n));
-                    int b = Math.max(0, Math.min(selEnd, n));
-                    if (edit.getSelectionStart() != a || edit.getSelectionEnd() != b) edit.setSelection(a, b);
-                } catch (Throwable t) {
+                    if (edit == null) return;
+                    try {
+                        settingFromRust = true;
+                        int n = edit.length();
+                        int a = Math.max(0, Math.min(selStart, n));
+                        int b = Math.max(0, Math.min(selEnd, n));
+                        if (edit.getSelectionStart() != a || edit.getSelectionEnd() != b) edit.setSelection(a, b);
+                    } catch (Throwable t) {
+                    } finally {
+                        settingFromRust = false;
+                    }
                 } finally {
-                    settingFromRust = false;
+                    synchronized (GEN_LOCK) { pendingOps = Math.max(0, pendingOps - 1); }
                 }
             }
         });
@@ -357,8 +387,14 @@ public final class Bridge {
                     imeShownSeen = false;
                     if (was) {
                         InputMethodManager imm = (InputMethodManager) act.getSystemService(Context.INPUT_METHOD_SERVICE);
-                        if (imm != null) imm.hideSoftInputFromWindow(edit.getWindowToken(), 0);
-                        edit.clearFocus();
+                        if (imm != null) {
+                            imm.hideSoftInputFromWindow(edit.getWindowToken(), 0);
+                            try {
+                                View dv = act.getWindow().getDecorView();
+                                imm.hideSoftInputFromWindow(dv.getWindowToken(), 0);
+                            } catch (Throwable t2) {}
+                        }
+                        try { edit.clearFocus(); } catch (Throwable t2) {}
                         edit.setFocusable(false);
                         edit.setFocusableInTouchMode(false);
                         applyImmersive();
@@ -382,7 +418,7 @@ public final class Bridge {
     /** Height of the on-screen keyboard in dp (0 when closed). */
     public static float getImeHeightDp() {
         try {
-            if (act == null || !keyboardWanted) return 0f;
+            if (act == null) return 0f;
             WindowInsets wi = act.getWindow().getDecorView().getRootWindowInsets();
             if (wi == null) return 0f;
             int px;
@@ -538,6 +574,56 @@ public final class Bridge {
                     i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     act.startActivity(i);
                 } catch (Throwable t) {}
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------ in-app APK update installer
+    private static final Object INSTALL_LOCK = new Object();
+    private static final ArrayList<String> installEvents = new ArrayList<String>();
+
+    private static void pushInstallEvent(int code, String msg) {
+        synchronized (INSTALL_LOCK) {
+            installEvents.add(code + String.valueOf((char) 1) + (msg == null ? "" : msg));
+        }
+        wake();
+    }
+
+    /** Rust polls this after installApk(): "<code>\u0001<msg>" (code 0 = needs install permission, 1 = installer opened, 2 = error). */
+    public static String takeInstallEvent() {
+        synchronized (INSTALL_LOCK) {
+            if (installEvents.isEmpty()) return "";
+            return installEvents.remove(0);
+        }
+    }
+
+    /** Open the system package installer for an APK downloaded into the app's private files/updates folder. */
+    public static void installApk(final String path) {
+        H.post(new Runnable() {
+            public void run() {
+                try {
+                    if (act == null || path == null || path.isEmpty()) { pushInstallEvent(2, "no file"); return; }
+                    File f = new File(path);
+                    if (!f.isFile()) { pushInstallEvent(2, "file missing"); return; }
+                    if (Build.VERSION.SDK_INT >= 26 && !act.getPackageManager().canRequestPackageInstalls()) {
+                        try {
+                            Intent s = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + act.getPackageName()));
+                            s.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            act.startActivity(s);
+                        } catch (Throwable t) {}
+                        pushInstallEvent(0, "permission");
+                        return;
+                    }
+                    String name = f.getName();
+                    Uri uri = Uri.parse("content://" + ApkProvider.AUTHORITY + "/" + Uri.encode(name));
+                    Intent i = new Intent(Intent.ACTION_VIEW);
+                    i.setDataAndType(uri, "application/vnd.android.package-archive");
+                    i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    act.startActivity(i);
+                    pushInstallEvent(1, "");
+                } catch (Throwable t) {
+                    pushInstallEvent(2, String.valueOf(t.getMessage()));
+                }
             }
         });
     }

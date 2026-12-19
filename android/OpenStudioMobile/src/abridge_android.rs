@@ -358,6 +358,33 @@ pub fn open_url(url: &str) {
     }
 }
 
+/// Ask the Java layer to open the system package installer for a downloaded update APK.
+pub fn install_apk(path: &str) {
+    let Some(b) = bridge() else { return };
+    if let Ok(mut env) = b.vm.attach_current_thread_permanently() {
+        if let Ok(jp) = env.new_string(path) {
+            let _ = env.call_static_method(&b.cls, "installApk", "(Ljava/lang/String;)V", &[JValue::Object(&jp)]);
+        }
+    }
+}
+
+/// Poll the result of install_apk: code 0 = needs "install unknown apps" permission, 1 = installer opened, 2 = error.
+pub fn take_install_event() -> Option<(i32, String)> {
+    let b = bridge()?;
+    let mut env = b.vm.attach_current_thread_permanently().ok()?;
+    let res = env.call_static_method(&b.cls, "takeInstallEvent", "()Ljava/lang/String;", &[]).ok()?.l().ok()?;
+    if res.is_null() {
+        return None;
+    }
+    let js = JString::from(res);
+    let s: String = env.get_string(&js).map(|x| x.into()).unwrap_or_default();
+    if s.is_empty() {
+        return None;
+    }
+    let (code, msg) = s.split_once('\u{1}').unwrap_or((s.as_str(), ""));
+    Some((code.parse::<i32>().unwrap_or(2), msg.to_string()))
+}
+
 pub fn ime_height_dp() -> f32 {
     let Some(b) = bridge() else { return 0.0 };
     let Ok(mut env) = b.vm.attach_current_thread_permanently() else { return 0.0 };
