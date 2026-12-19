@@ -1270,6 +1270,7 @@ pub struct MobileApp {
     avail: Vec<usize>,        // indexes into MODELS that the PC actually has installed
     models_known: bool,       // true once the PC reported its model list
     upd_checking: bool,
+    upd_manual: bool,
     upd_checked: bool,
     upd_latest: Option<UpdInfo>,
     upd_err: Option<String>,
@@ -1392,6 +1393,7 @@ impl MobileApp {
             avail: Vec::new(),
             models_known: false,
             upd_checking: false,
+            upd_manual: false,
             upd_checked: false,
             upd_latest: None,
             upd_err: None,
@@ -1815,6 +1817,8 @@ impl MobileApp {
                 Ev::Update(res) => {
                     self.upd_checking = false;
                     self.upd_checked = true;
+                    let manual = self.upd_manual;
+                    self.upd_manual = false;
                     match res {
                         Ok(Some(u)) => {
                             self.upd_err = None;
@@ -1830,10 +1834,16 @@ impl MobileApp {
                         Ok(None) => {
                             self.upd_err = None;
                             self.upd_latest = None;
+                            if manual {
+                                self.toast(format!("{} v{APP_VERSION}", msg("OpenStudio is up to date", "OpenStudio محدَّث — أحدث إصدار")));
+                            }
                         }
                         Err(e) => {
                             self.upd_err = Some(e);
                             self.upd_latest = None;
+                            if manual {
+                                self.toast(msg("Couldn't check for updates — check the internet connection", "تعذّر التحقق من التحديثات — تحقق من اتصال الإنترنت"));
+                            }
                         }
                     }
                 }
@@ -3588,6 +3598,7 @@ fn draw_settings_sheet(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, s
                 app.toast(msg("Checking for updates…", "جارٍ التحقق من التحديثات…"));
             } else {
                 app.upd_checking = true;
+                app.upd_manual = true;
                 spawn_update_check(app.tx.clone(), ctx.clone());
                 app.toast(msg("Checking for updates…", "جارٍ التحقق من التحديثات…"));
             }
@@ -3596,13 +3607,11 @@ fn draw_settings_sheet(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, s
         p.rect_filled(about_rect, CornerRadius::same(12), if ar.hovered() { c.surf3 } else { c.surf2.gamma_multiply(0.6) });
         p.rect_stroke(about_rect, CornerRadius::same(12), Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
         if rtl {
-            paint_icon(&p, Pos2::new(about_rect.right() - 18.0, about_rect.center().y), IC_INFO, 15.0, c.accent);
-            p.text(Pos2::new(about_rect.right() - 32.0, about_rect.center().y), Align2::RIGHT_CENTER, T(tr("About OpenStudio", "حول OpenStudio")), medium(13.5), c.text);
-            p.text(Pos2::new(about_rect.left() + 14.0, about_rect.center().y), Align2::LEFT_CENTER, DEVELOPER, reg(12.0), c.dim);
+            paint_icon(&p, Pos2::new(about_rect.right() - 18.0, about_rect.center().y), IC_INFO, 14.5, c.accent);
+            p.text(Pos2::new(about_rect.right() - 32.0, about_rect.center().y), Align2::RIGHT_CENTER, T(tr("About", "حول")), medium(13.0), c.text);
         } else {
-            paint_icon(&p, Pos2::new(about_rect.left() + 18.0, about_rect.center().y), IC_INFO, 15.0, c.accent);
-            p.text(Pos2::new(about_rect.left() + 32.0, about_rect.center().y), Align2::LEFT_CENTER, "About OpenStudio", medium(13.5), c.text);
-            p.text(Pos2::new(about_rect.right() - 14.0, about_rect.center().y), Align2::RIGHT_CENTER, DEVELOPER, reg(12.0), c.dim);
+            paint_icon(&p, Pos2::new(about_rect.left() + 18.0, about_rect.center().y), IC_INFO, 14.5, c.accent);
+            p.text(Pos2::new(about_rect.left() + 32.0, about_rect.center().y), Align2::LEFT_CENTER, T(tr("About", "حول")), medium(13.0), c.text);
         }
         if ar.clicked() {
             app.sheet = SheetKind::About;
@@ -3885,7 +3894,7 @@ fn draw_viewer(app: &mut MobileApp, ctx: &egui::Context, screen: Rect) {
             if let Some(pp) = &path {
                 let fname = pp.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| format!("OpenStudio_{}.png", lib_now_millis()));
                 if abridge::save_to_pictures(&pp.to_string_lossy(), &fname) {
-                    app.toast(msg("Saved to Pictures/OpenStudio", "تم الحفظ في الصور/OpenStudio"));
+                    app.toast(msg("Saved to Pictures/Library", "تم الحفظ في الصور/OpenStudio"));
                 } else {
                     app.toast(msg("Could not save the image", "تعذّر حفظ الصورة"));
                 }
@@ -4516,7 +4525,7 @@ fn draw_lib_viewer(app: &mut MobileApp, ctx: &egui::Context, screen: Rect) {
         if dlr.clicked() {
             let fname = item.path.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| format!("OpenStudio_{}.png", lib_now_ms()));
             if abridge::save_to_pictures(&item.path.to_string_lossy(), &fname) {
-                app.toast(msg("Saved to Pictures/OpenStudio", "تم الحفظ في الصور/OpenStudio"));
+                app.toast(msg("Saved to Pictures/Library", "تم الحفظ في الصور/OpenStudio"));
             } else {
                 app.toast(msg("Could not save the image", "تعذّر حفظ الصورة"));
             }

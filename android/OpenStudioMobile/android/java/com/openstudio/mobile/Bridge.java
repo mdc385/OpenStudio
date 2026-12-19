@@ -316,7 +316,7 @@ public final class Bridge {
                 ContentValues v = new ContentValues();
                 v.put(MediaStore.Images.Media.DISPLAY_NAME, name);
                 v.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
-                v.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/OpenStudio");
+                v.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Library");
                 v.put(MediaStore.Images.Media.IS_PENDING, 1);
                 Uri uri = act.getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
                 if (uri == null) return null;
@@ -334,7 +334,7 @@ public final class Bridge {
                 act.getContentResolver().update(uri, done, null, null);
                 return uri;
             } else {
-                java.io.File dir = new java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "OpenStudio");
+                java.io.File dir = new java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Library");
                 if (!dir.exists()) dir.mkdirs();
                 java.io.File dst = new java.io.File(dir, name);
                 java.io.FileInputStream in = new java.io.FileInputStream(srcPath);

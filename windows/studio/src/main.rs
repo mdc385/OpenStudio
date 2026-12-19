@@ -7104,7 +7104,7 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
         } else if let Some(e) = &snap.check_err {
             (T(tr("Couldn't check for updates", "تعذّر التحقق من التحديثات")), T(&truncate_chars(e, 60)), c_red())
         } else if snap.checked {
-            (T(tr("You have the latest version", "لديك أحدث إصدار")), T(&format!("v{APP_VERSION} · {}", tr("up to date ✓", "محدَّث ✓"))), c_green())
+            (T(tr("You have the latest version", "لديك أحدث إصدار")), T(&format!("v{APP_VERSION} · {}", tr("up to date", "محدَّث"))), c_green())
         } else {
             (T(tr("Installed version", "الإصدار المثبّت")), T(&format!("v{APP_VERSION} · {}", tr("updates come from GitHub releases", "التحديثات من إصدارات GitHub"))), c_muted())
         };
@@ -8339,6 +8339,20 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--selftest") {
         selftest(&args);
         return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--selftest-download") {
+        // hidden diagnostic: exercises the HTTPS downloader (redirects, resume) and logs the result
+        let url = args.get(pos + 1).cloned().unwrap_or_default();
+        let dest = PathBuf::from(args.get(pos + 2).cloned().unwrap_or_else(|| "dl_test.bin".into()));
+        let t0 = Instant::now();
+        let res = download_to(&url, &dest, &|_d, _t| {});
+        let report = match res {
+            Ok(()) => format!("OK {} bytes in {:.1}s -> {}", std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0), t0.elapsed().as_secs_f32(), dest.display()),
+            Err(e) => format!("FAIL {e}"),
+        };
+        let _ = std::fs::create_dir_all(data_dir());
+        let _ = std::fs::write(data_dir().join("selftest_download.txt"), &report);
+        std::process::exit(if report.starts_with("OK") { 0 } else { 1 });
     }
     // window / taskbar icon from the shared project icon
     let icon = image::load_from_memory(include_bytes!("../assets/app_icon_512.png"))
