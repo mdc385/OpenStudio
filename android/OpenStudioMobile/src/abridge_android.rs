@@ -1,6 +1,7 @@
 // Android JNI bridge (Rust side) — talks to android/java/com/openstudio/mobile/Bridge.java.
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::{JavaVM, NativeMethod};
+use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
 struct Bridge {
@@ -49,6 +50,108 @@ pub extern "system" fn Java_com_openstudio_mobile_Bridge_nativeVoice(mut env: jn
     }
     if let Some(ctx) = WAKE_CTX.get() {
         ctx.request_repaint();
+    }
+}
+
+// ------------------------------------------------------------------ IME text / selection events
+/// Event pushed by the hidden EditText: `gen` is the Java-side generation at the time of the edit
+/// (events older than Rust's latest pushed generation are dropped by the caller), `kind` 0 = text
+/// changed (`text` = full new field text), 1 = selection changed (`sel_start`/`sel_end`, UTF-16).
+#[derive(Clone)]
+pub struct ImeEv {
+    pub gen: i32,
+    pub kind: i32,
+    pub text: Option<String>,
+    pub sel_start: usize,
+    pub sel_end: usize,
+}
+
+static IME_Q: OnceLock<Mutex<VecDeque<ImeEv>>> = OnceLock::new();
+fn ime_q() -> &'static Mutex<VecDeque<ImeEv>> {
+    IME_Q.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// Called from Bridge.java's EditText (main thread) on every user text / selection change.
+#[no_mangle]
+#[allow(non_snake_case)]
+pub extern "system" fn Java_com_openstudio_mobile_Bridge_nativeImeEvent(mut env: jni::JNIEnv, _class: JClass, gen: i32, kind: i32, text: JString, sel_start: i32, sel_end: i32) {
+    let s: String = env.get_string(&text).map(|x| x.into()).unwrap_or_default();
+    if let Ok(mut q) = ime_q().lock() {
+        if q.len() < 512 {
+            q.push_back(ImeEv {
+                gen,
+                kind,
+                text: if kind == 0 { Some(s) } else { None },
+                sel_start: sel_start.max(0) as usize,
+                sel_end: sel_end.max(0) as usize,
+            });
+        }
+    }
+    if let Some(ctx) = WAKE_CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
+/// Drain the queued IME events (no JNI involved).
+pub fn take_ime_events() -> Vec<ImeEv> {
+    let mut out = Vec::new();
+    if let Ok(mut q) = ime_q().lock() {
+        while let Some(e) = q.pop_front() {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// Rust -> Java: replace the hidden EditText text and selection (new generation).
+pub fn ime_set_text(text: &str, sel_start: i32, sel_end: i32, gen: i32) {
+    let Some(b) = bridge() else { return };
+    if let Ok(mut env) = b.vm.attach_current_thread_permanently() {
+        if let Ok(js) = env.new_string(text) {
+            let _ = env.call_static_method(
+                &b.cls,
+                "setTextFromRust",
+                "(Ljava/lang/String;III)V",
+                &[JValue::Object(&js), JValue::Int(sel_start), JValue::Int(sel_end), JValue::Int(gen)],
+            );
+        }
+    }
+}
+
+/// Rust -> Java: move the hidden EditText selection / caret only (new generation).
+pub fn ime_set_selection(sel_start: i32, sel_end: i32, gen: i32) {
+    let Some(b) = bridge() else { return };
+    if let Ok(mut env) = b.vm.attach_current_thread_permanently() {
+        let _ = env.call_static_method(
+            &b.cls,
+            "setSelectionFromRust",
+            "(III)V",
+            &[JValue::Int(sel_start), JValue::Int(sel_end), JValue::Int(gen)],
+        );
+    }
+}
+
+/// Read the device clipboard as plain text.
+pub fn clipboard_get() -> String {
+    let Some(b) = bridge() else { return String::new() };
+    let Ok(mut env) = b.vm.attach_current_thread_permanently() else { return String::new() };
+    let res = env.call_static_method(&b.cls, "getClipboardText", "()Ljava/lang/String;", &[]).and_then(|v| v.l());
+    match res {
+        Ok(obj) if !obj.is_null() => {
+            let js = JString::from(obj);
+            env.get_string(&js).map(|s| s.into()).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
+}
+
+/// Write plain text to the device clipboard.
+pub fn clipboard_set(s: &str) {
+    let Some(b) = bridge() else { return };
+    if let Ok(mut env) = b.vm.attach_current_thread_permanently() {
+        if let Ok(js) = env.new_string(s) {
+            let _ = env.call_static_method(&b.cls, "setClipboardText", "(Ljava/lang/String;)V", &[JValue::Object(&js)]);
+        }
     }
 }
 
@@ -155,6 +258,11 @@ pub fn init(app: &android_activity::AndroidApp) {
                 name: jni::strings::JNIString::from("nativeVoice"),
                 sig: jni::strings::JNIString::from("(ILjava/lang/String;)V"),
                 fn_ptr: Java_com_openstudio_mobile_Bridge_nativeVoice as *mut std::ffi::c_void,
+            },
+            NativeMethod {
+                name: jni::strings::JNIString::from("nativeImeEvent"),
+                sig: jni::strings::JNIString::from("(IILjava/lang/String;II)V"),
+                fn_ptr: Java_com_openstudio_mobile_Bridge_nativeImeEvent as *mut std::ffi::c_void,
             },
         ];
         let _ = env.register_native_methods(&cls, &methods);

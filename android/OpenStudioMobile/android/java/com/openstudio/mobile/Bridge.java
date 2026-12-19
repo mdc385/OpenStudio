@@ -69,11 +69,21 @@ public final class Bridge {
                     applyImmersive();
                     installHooks(a);
                     if (edit != null) return;
-                    edit = new EditText(a);
+                    // Invisible EditText that owns the IME connection. It is a real editable field
+                    // (selection, composing, clipboard all handled by Android) but is painted by Rust.
+                    edit = new EditText(a) {
+                        @Override
+                        protected void onSelectionChanged(int selStart, int selEnd) {
+                            super.onSelectionChanged(selStart, selEnd);
+                            if (!settingFromRust) pushSelectionEvent(selStart, selEnd);
+                        }
+                    };
                     edit.setBackgroundColor(Color.TRANSPARENT);
                     edit.setTextColor(Color.TRANSPARENT);
                     edit.setHighlightColor(Color.TRANSPARENT);
                     edit.setAlpha(0.02f);
+                    edit.setCursorVisible(false);
+                    edit.setSoundEffectsEnabled(false);
                     edit.setFocusable(false);
                     edit.setFocusableInTouchMode(false);
                     edit.setInputType(InputType.TYPE_CLASS_TEXT
@@ -81,13 +91,13 @@ public final class Bridge {
                             | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
                     edit.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_ACTION_NONE);
                     edit.setPadding(0, 0, 0, 0);
-                    // every keystroke / composing-text update wakes the renderer immediately;
-                    // changes pushed from Rust (setText) are ignored to avoid a wake loop
+                    // every user edit (typing, deleting, composing, paste, cut) is pushed to Rust with
+                    // the current generation; programmatic changes from Rust are tagged and ignored here
                     edit.addTextChangedListener(new android.text.TextWatcher() {
                         public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
                         public void onTextChanged(CharSequence s, int start, int before, int count) {}
                         public void afterTextChanged(android.text.Editable s) {
-                            if (!settingFromRust) wake();
+                            if (!settingFromRust) pushTextEvent();
                         }
                     });
                     ViewGroup content = (ViewGroup) a.findViewById(android.R.id.content);
@@ -175,33 +185,129 @@ public final class Bridge {
         });
     }
 
-    public static void setText(final String s) {
-        if (s == null) return;
+    // ------------------------------------------------------------------ text input sync
+    // The hidden EditText is the source of truth while the keyboard is open. Every user edit or
+    // selection change is pushed to Rust through nativeImeEvent() with the current generation
+    // (`rustGen`), which is bumped ONLY when Rust pushes text / selection itself. Rust drops events
+    // with an older generation, so deleting or typing can never be overwritten by a stale echo and
+    // a delayed keystroke can never clobber a fresh programmatic change (send / clear / chips).
+    /** kind 0 = text changed (text provided), kind 1 = selection changed. */
+    public static native void nativeImeEvent(int gen, int kind, String text, int selStart, int selEnd);
+    private static volatile int rustGen = 0;
+
+    private static void pushTextEvent() {
+        try {
+            if (edit == null) return;
+            String t = edit.getText() == null ? "" : edit.getText().toString();
+            int a = edit.getSelectionStart();
+            int b = edit.getSelectionEnd();
+            if (a < 0) a = t.length();
+            if (b < 0) b = t.length();
+            nativeImeEvent(rustGen, 0, t, a, b);
+        } catch (Throwable t) {}
+    }
+
+    private static void pushSelectionEvent(int selStart, int selEnd) {
+        try {
+            nativeImeEvent(rustGen, 1, "", selStart, selEnd);
+        } catch (Throwable t) {}
+    }
+
+    /** Rust -> Java: replace the EditText content (and its selection) with a new generation. */
+    public static void setTextFromRust(final String s, final int selStart, final int selEnd, final int gen) {
         H.post(new Runnable() {
             public void run() {
+                rustGen = gen;
+                if (edit == null) return;
                 try {
-                    if (edit == null) return;
-                    String cur = edit.getText().toString();
-                    if (!cur.equals(s)) {
-                        settingFromRust = true;
-                        try {
-                            edit.setText(s);
-                            try { edit.setSelection(s.length()); } catch (Throwable t) {}
-                        } finally {
-                            settingFromRust = false;
-                        }
-                    }
-                } catch (Throwable t) {}
+                    settingFromRust = true;
+                    String cur = edit.getText() == null ? "" : edit.getText().toString();
+                    if (!cur.equals(s)) edit.setText(s);
+                    int n = edit.length();
+                    int a = Math.max(0, Math.min(selStart, n));
+                    int b = Math.max(0, Math.min(selEnd, n));
+                    if (edit.getSelectionStart() != a || edit.getSelectionEnd() != b) edit.setSelection(a, b);
+                } catch (Throwable t) {
+                } finally {
+                    settingFromRust = false;
+                }
             }
         });
     }
 
+    /** Rust -> Java: move the native selection / caret only (no setText, keeps IME composing alive). */
+    public static void setSelectionFromRust(final int selStart, final int selEnd, final int gen) {
+        H.post(new Runnable() {
+            public void run() {
+                rustGen = gen;
+                if (edit == null) return;
+                try {
+                    settingFromRust = true;
+                    int n = edit.length();
+                    int a = Math.max(0, Math.min(selStart, n));
+                    int b = Math.max(0, Math.min(selEnd, n));
+                    if (edit.getSelectionStart() != a || edit.getSelectionEnd() != b) edit.setSelection(a, b);
+                } catch (Throwable t) {
+                } finally {
+                    settingFromRust = false;
+                }
+            }
+        });
+    }
+
+    /** Kept for compatibility: replace the hidden field content (selection at the end). */
+    public static void setText(final String s) {
+        setTextFromRust(s == null ? "" : s, s == null ? 0 : s.length(), s == null ? 0 : s.length(), ++rustGen);
+    }
+
     public static String getText() {
         try {
-            return edit == null ? "" : edit.getText().toString();
+            return edit == null || edit.getText() == null ? "" : edit.getText().toString();
         } catch (Throwable t) {
             return "";
         }
+    }
+
+    /** Read the device clipboard (plain text). Runs on the UI thread with a short timeout. */
+    public static String getClipboardText() {
+        final String[] out = new String[]{""};
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        H.post(new Runnable() {
+            public void run() {
+                try {
+                    if (act != null) {
+                        android.content.ClipboardManager cm = (android.content.ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm != null && cm.hasPrimaryClip()) {
+                            android.content.ClipData clip = cm.getPrimaryClip();
+                            if (clip != null && clip.getItemCount() > 0) {
+                                CharSequence cs = clip.getItemAt(0).coerceToText(act);
+                                if (cs != null) out[0] = cs.toString();
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                } finally {
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            latch.await(900, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {}
+        return out[0] == null ? "" : out[0];
+    }
+
+    /** Write plain text to the device clipboard. */
+    public static void setClipboardText(final String s) {
+        H.post(new Runnable() {
+            public void run() {
+                try {
+                    if (act == null || s == null) return;
+                    android.content.ClipboardManager cm = (android.content.ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("OpenStudio", s));
+                } catch (Throwable t) {}
+            }
+        });
     }
 
     public static void showKeyboard() {
@@ -217,10 +323,18 @@ public final class Bridge {
                     if (!edit.hasFocus()) edit.requestFocus();
                     InputMethodManager imm = (InputMethodManager) act.getSystemService(Context.INPUT_METHOD_SERVICE);
                     if (imm != null) {
-                        // restartInput resets + re-lays out the whole IME, so only do it when the
-                        // keyboard was not already open (tapping the composer again stays instant)
+                        // restartInput re-lays out the whole IME, so only do it when the keyboard
+                        // was not already open (tapping an already-active field stays instant)
                         if (!wasWanted) imm.restartInput(edit);
                         imm.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT);
+                        // some IMEs ignore the first showSoftInput right after the focus change
+                        H.postDelayed(new Runnable() {
+                            public void run() {
+                                try {
+                                    if (keyboardWanted && edit != null && !edit.hasFocus()) edit.requestFocus();
+                                } catch (Throwable t) {}
+                            }
+                        }, 120);
                     }
                     // the IME slides in over ~250 ms: wake the renderer during the slide so the
                     // composer glides up with it instead of jumping when the timer next fires

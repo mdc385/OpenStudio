@@ -26,6 +26,14 @@ mod abridge;
 
 #[cfg(not(target_os = "android"))]
 mod abridge {
+    #[derive(Clone)]
+    pub struct ImeEv {
+        pub gen: i32,
+        pub kind: i32,
+        pub text: Option<String>,
+        pub sel_start: usize,
+        pub sel_end: usize,
+    }
     pub fn set_text(_s: &str) {}
     pub fn get_text() -> String { String::new() }
     pub fn show_keyboard() {}
@@ -47,6 +55,11 @@ mod abridge {
     pub fn update_widget_status(_status: &str, _online: bool, _model: &str) {}
     pub fn refresh_widgets() {}
     pub fn minimize_app() {}
+    pub fn take_ime_events() -> Vec<ImeEv> { Vec::new() }
+    pub fn ime_set_text(_text: &str, _sel_start: i32, _sel_end: i32, _gen: i32) {}
+    pub fn ime_set_selection(_sel_start: i32, _sel_end: i32, _gen: i32) {}
+    pub fn clipboard_get() -> String { String::new() }
+    pub fn clipboard_set(_s: &str) {}
 }
 
 // shared prompt-suggestion engine (same file is included by the desktop app)
@@ -56,7 +69,7 @@ include!("prompt_algo.rs");
 const PASSCODE: &str = "385i22722939";
 const DEFAULT_PORT: u16 = 8765;
 const DISCOVERY_PORT: u16 = 45678;
-const APP_VERSION: &str = "1.4.0";
+const APP_VERSION: &str = "1.5.0";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 const DEVELOPER: &str = "Xoventic";
 
@@ -1528,9 +1541,17 @@ pub struct MobileApp {
     kb_shift: bool,
     kb_target_ip: bool,
     ime_dp: f32,
-    ime_last_java: String,
-    ime_last_rust: String,
-    ime_pending: Option<(String, Instant)>,
+    ime_gen: i32,
+    ime_sel_start: usize, // UTF-16 selection offsets (from / pushed to the native EditText)
+    ime_sel_end: usize,
+    ime_sel_anchor: usize, // UTF-16 anchor while drag-selecting in Rust
+    field_press: Option<(Instant, Pos2, usize)>, // press time, position, anchor (UTF-16)
+    field_long_at: Option<Instant>,
+    field_last_tap: Option<(Instant, Pos2)>,
+    field_dragging: bool,
+    field_moved_drag: bool, // true once the finger moved after a normal drag-select press
+    field_menu: bool,
+    field_menu_rect: Option<Rect>,
     kb_anim_until: Option<Instant>,
     last_immersive: Instant,
     egui_ctx: egui::Context,
@@ -1679,9 +1700,17 @@ impl MobileApp {
             kb_shift: false,
             kb_target_ip: false,
             ime_dp: 0.0,
-            ime_last_java: String::new(),
-            ime_last_rust: String::new(),
-            ime_pending: None,
+            ime_gen: 0,
+            ime_sel_start: 0,
+            ime_sel_end: 0,
+            ime_sel_anchor: 0,
+            field_press: None,
+            field_long_at: None,
+            field_last_tap: None,
+            field_dragging: false,
+            field_moved_drag: false,
+            field_menu: false,
+            field_menu_rect: None,
             kb_anim_until: None,
             last_immersive: Instant::now() - Duration::from_secs(2),
             egui_ctx: ctx.clone(),
@@ -1767,6 +1796,12 @@ impl MobileApp {
         let cur = self.input.trim_end().to_string();
         let merged = if cur.is_empty() { t.to_string() } else { format!("{cur} {t}") };
         self.input = merged.chars().take(3000).collect();
+        #[cfg(target_os = "android")]
+        if self.kb_open && !self.kb_target_ip && !self.kb_target_rename {
+            let cur = self.input.clone();
+            let n = utf16_len(&cur);
+            self.ime_push_text(&cur, n, n);
+        }
         self.voice_partial.clear();
         // nudge a frame or two so the composer height / IME mirror catch up immediately
         self.kb_anim_until = Some(Instant::now() + Duration::from_millis(40));
@@ -2047,55 +2082,53 @@ impl MobileApp {
         self.save_settings();
     }
 
-    fn open_ime(&mut self, target_ip: bool) {
-        if self.locked {
-            return;
-        }
-        self.kb_open = true;
-        self.kb_target_ip = target_ip;
-        self.kb_target_rename = false;
-        let cur = if target_ip { self.ip_input.clone() } else { self.input.clone() };
-        self.ime_last_rust = cur.clone();
-        self.ime_last_java = cur.clone();
-        self.ime_pending = Some((cur.clone(), Instant::now()));
-        abridge::set_text(&cur);
-        abridge::show_keyboard();
-        // follow the keyboard slide-in at 60 fps so the composer glides with it
-        self.kb_anim_until = Some(Instant::now() + Duration::from_millis(620));
-        if !target_ip {
-            self.ip_focus = false;
-        }
-    }
-
     fn close_ime(&mut self) {
         if self.kb_open || self.kb_target_ip || self.kb_target_rename {
             self.kb_open = false;
             self.kb_target_ip = false;
             self.kb_target_rename = false;
             self.ime_dp = 0.0;
+            self.field_menu = false;
+            self.field_menu_rect = None;
+            self.field_press = None;
+            self.field_long_at = None;
+            self.field_dragging = false;
             abridge::hide_keyboard();
         }
     }
 
-    /// Open the device keyboard for the "Rename chat" dialog field.
+    /// Open the device keyboard for the "Rename chat" dialog field (caret at the end).
     fn open_ime_rename(&mut self) {
-        if self.locked || !self.rename_open {
-            return;
-        }
-        self.kb_open = true;
-        self.kb_target_ip = false;
-        self.kb_target_rename = true;
-        self.rename_open_at = Instant::now();
-        let cur = self.rename_text.clone();
-        self.ime_last_rust = cur.clone();
-        self.ime_last_java = cur.clone();
-        self.ime_pending = Some((cur.clone(), Instant::now()));
-        abridge::set_text(&cur);
-        abridge::show_keyboard();
-        self.kb_anim_until = Some(Instant::now() + Duration::from_millis(620));
+        self.open_ime_rename_at(None);
     }
 
-    /// Keep the hidden native EditText (default device keyboard) in sync with the Rust text fields.
+    /// Push the field text (and its selection, UTF-16 units) to the native EditText with a new
+    /// generation — the single place where Rust changes what the keyboard edits.
+    fn ime_push_text(&mut self, text: &str, sel_start: usize, sel_end: usize) {
+        self.ime_gen = self.ime_gen.wrapping_add(1);
+        self.ime_sel_start = sel_start;
+        self.ime_sel_end = sel_end;
+        #[cfg(target_os = "android")]
+        abridge::ime_set_text(text, sel_start as i32, sel_end as i32, self.ime_gen);
+        #[cfg(not(target_os = "android"))]
+        let _ = text;
+    }
+
+    /// Move the native selection / caret only (keeps IME composing + suggestions intact).
+    fn ime_push_selection(&mut self, anchor: usize, focus: usize) {
+        self.ime_gen = self.ime_gen.wrapping_add(1);
+        self.ime_sel_start = anchor;
+        self.ime_sel_end = focus;
+        self.ime_sel_anchor = anchor;
+        #[cfg(target_os = "android")]
+        abridge::ime_set_selection(anchor as i32, focus as i32, self.ime_gen);
+    }
+
+    /// Drain the IME events pushed by the native EditText (typing, deleting, composing, paste,
+    /// cut, selection) and handle the keyboard state. The EditText is the single source of truth
+    /// while typing: events older than the last Rust-pushed generation are dropped, so deleting or
+    /// typing can never be overwritten by a stale echo and programmatic edits (send / clear / chips
+    /// / voice / cut / paste) always win.
     fn sync_ime(&mut self, ctx: &egui::Context) {
         let _ = ctx;
         #[cfg(target_os = "android")]
@@ -2109,6 +2142,7 @@ impl MobileApp {
             if !self.rename_open && self.kb_target_rename {
                 self.close_ime();
             }
+            let evs = abridge::take_ime_events();
             if !(self.kb_open || self.kb_target_ip || self.kb_target_rename) {
                 // keyboard closed: no JNI round-trips at all on the 60 fps frames of a running job
                 self.ime_dp = 0.0;
@@ -2119,59 +2153,49 @@ impl MobileApp {
                 abridge::ensure_immersive();
             }
             self.ime_dp = abridge::ime_height_dp();
-            let focused = self.kb_open && !self.locked;
-            let target_ip = self.kb_target_ip;
-            let target_rename = self.kb_target_rename;
-            let jt = abridge::get_text();
-            if jt != self.ime_last_java {
-                let mut accept = true;
-                if let Some((pt, at)) = &self.ime_pending {
-                    // setText from Rust is posted to the UI thread; until it lands the native field may
-                    // still hold the previous value. Give it a short grace period only — anything typed
-                    // after that is accepted immediately (keeps fast typing right after send / chip taps).
-                    if jt != *pt && at.elapsed().as_millis() < 140 {
-                        accept = false;
-                    }
+            for ev in evs {
+                if ev.gen < self.ime_gen {
+                    continue; // stale event from before the last Rust-side edit
                 }
-                if accept {
-                    self.ime_last_java = jt.clone();
-                    if jt == self.ime_last_rust {
-                        // echo of our own setText
-                    } else if focused {
-                        if target_ip {
-                            let clean: String = jt.chars().filter(|ch| ch.is_ascii_digit() || *ch == '.' || *ch == ':').take(42).collect();
-                            self.ip_input = clean.clone();
-                            self.ime_last_rust = clean;
-                        } else if target_rename {
-                            let lim: String = jt.chars().filter(|ch| *ch != '\n' && *ch != '\r').take(48).collect();
-                            self.rename_text = lim.clone();
-                            self.ime_last_rust = lim;
-                        } else if jt.contains('\n') || jt.contains('\r') {
-                            let cleaned: String = jt.chars().filter(|ch| *ch != '\n' && *ch != '\r').take(3000).collect();
-                            self.input = cleaned.clone();
-                            self.ime_last_rust = cleaned.clone();
-                            self.ime_pending = Some((cleaned.clone(), Instant::now()));
-                            abridge::set_text(&cleaned);
-                            self.submit(ctx);
+                self.ime_sel_start = ev.sel_start;
+                self.ime_sel_end = ev.sel_end;
+                let Some(text) = ev.text else { continue };
+                if self.kb_target_ip {
+                    let clean: String = text.chars().filter(|ch| ch.is_ascii_digit() || *ch == '.' || *ch == ':').take(42).collect();
+                    if clean != text {
+                        self.ip_input = clean.clone();
+                        let n = utf16_len(&clean);
+                        self.ime_push_text(&clean, n, n);
+                    } else {
+                        self.ip_input = clean;
+                    }
+                } else if self.kb_target_rename {
+                    let lim: String = text.chars().filter(|ch| *ch != '\n' && *ch != '\r').take(48).collect();
+                    if lim != text {
+                        self.rename_text = lim.clone();
+                        let n = utf16_len(&lim);
+                        self.ime_push_text(&lim, n, n);
+                    } else {
+                        self.rename_text = lim;
+                        self.field_menu = self.field_menu && self.ime_sel_start != self.ime_sel_end;
+                    }
+                } else if !self.locked {
+                    if text.contains('\n') || text.contains('\r') {
+                        let cleaned: String = text.chars().filter(|ch| *ch != '\n' && *ch != '\r').take(3000).collect();
+                        self.input = if cleaned.is_empty() { self.input.trim_end().to_string() } else { cleaned };
+                        self.field_menu = false;
+                        if self.input.trim().is_empty() {
+                            self.input.clear();
+                            self.ime_push_text("", 0, 0);
                         } else {
-                            let lim: String = jt.chars().take(3000).collect();
-                            self.input = lim.clone();
-                            self.ime_last_rust = lim;
+                            self.submit(ctx);
                         }
+                    } else {
+                        let lim: String = text.chars().take(3000).collect();
+                        self.input = lim;
+                        self.field_menu = self.field_menu && self.ime_sel_start != self.ime_sel_end;
                     }
                 }
-            }
-            let cur = if target_ip {
-                self.ip_input.clone()
-            } else if target_rename {
-                self.rename_text.clone()
-            } else {
-                self.input.clone()
-            };
-            if cur != self.ime_last_rust {
-                self.ime_last_rust = cur.clone();
-                self.ime_pending = Some((cur.clone(), Instant::now()));
-                abridge::set_text(&cur);
             }
         }
     }
@@ -2542,6 +2566,13 @@ impl MobileApp {
             self.stop_voice_state();
         }
         self.input.clear();
+        self.field_menu = false;
+        self.ime_sel_start = 0;
+        self.ime_sel_end = 0;
+        #[cfg(target_os = "android")]
+        if self.kb_open && !self.kb_target_ip && !self.kb_target_rename {
+            self.ime_push_text("", 0, 0);
+        }
         push_prompt_history_m(&prompt);
         self.refresh_suggestions_async();
         let chat = self.active;
@@ -2857,53 +2888,937 @@ fn draw_user_bubble(ui: &mut egui::Ui, text: &str, col_w: f32, rtl: bool, c: Pal
 }
 
 /// Height of the composer box (grows with wrapped input lines, max 3 lines).
-fn composer_box_height(ui: &egui::Ui, app: &MobileApp, total_w: f32) -> f32 {
+fn composer_box_height(ui: &egui::Ui, app: &MobileApp, total_w: f32, rtl_mode: bool) -> f32 {
     let text_w = (total_w - 36.0).max(80.0);
-    let lines = wrap_logical(ui, &app.input, reg(16.5), text_w).len().clamp(1, 3);
+    let lines = field_layout(ui, &app.input, &reg(16.5), text_w, rtl_mode).lines.len().clamp(1, 3);
     12.0 + lines as f32 * 22.0 + 8.0 + 38.0 + 8.0
 }
 
-/// Painted composer text area (mirrors the hidden native EditText on Android).
-fn paint_composer_field(ui: &egui::Ui, rect: Rect, input: &str, lines: &[String], show_lines: usize, rtl: bool, active: bool, c: Pal, t: f64, font: FontId) {
-    let p = ui.painter().with_clip_rect(rect);
-    let blink = active && ((t * 1.4) as i64) % 2 == 0;
-    if input.is_empty() {
-        let hint = T(tr("Describe the image…", "اوصف الصورة…"));
-        let hw = ui.fonts_mut(|f| f.layout_no_wrap(hint.clone(), font.clone(), c.muted).size().x);
-        if rtl {
-            p.text(Pos2::new(rect.right(), rect.top() + 11.0), Align2::RIGHT_CENTER, hint, font.clone(), c.muted);
-            if blink {
-                p.rect_filled(Rect::from_min_size(Pos2::new(rect.right() - 2.0, rect.top() + 1.0), Vec2::new(2.0, 20.0)), CornerRadius::same(1), c.accent);
+// ------------------------------------------------------------------ rich input field (layout, caret, selection, gestures)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldTarget {
+    Composer,
+    Rename,
+}
+
+fn utf16_len(s: &str) -> usize {
+    s.chars().map(|c| c.len_utf16()).sum()
+}
+fn utf16_to_char_idx(s: &str, u: usize) -> usize {
+    if u == 0 {
+        return 0;
+    }
+    let mut acc = 0usize;
+    for (ci, ch) in s.chars().enumerate() {
+        acc += ch.len_utf16();
+        if acc > u {
+            return ci;
+        }
+    }
+    s.chars().count()
+}
+fn char_to_utf16_idx(s: &str, ci: usize) -> usize {
+    s.chars().take(ci).map(|c| c.len_utf16()).sum()
+}
+fn field_text_w(ui: &egui::Ui, font: &FontId, s: &str) -> f32 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x)
+}
+
+struct FTok {
+    ls: usize, // logical char start (index into the whole field text)
+    le: usize, // logical char end (exclusive)
+    s: String,
+    rtl: bool, // RTL (Arabic) token
+    x0: f32,   // relative x inside the visual line
+    x1: f32,
+}
+struct FLine {
+    toks: Vec<FTok>,
+    width: f32,
+    cstart: usize,
+    cend: usize,
+}
+struct FField {
+    lines: Vec<FLine>,
+    nchars: usize,
+}
+
+/// Split one logical line [cs, ce) into visual-order tokens (same rules as `vis_tokens` / `vis_compute`,
+/// but remembering each token's logical char range).
+fn field_line_tokens(chars: &[char], cs: usize, ce: usize, base_rtl: bool) -> Vec<(usize, usize, String, bool)> {
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut i = cs;
+    while i < ce {
+        while i < ce && chars[i].is_whitespace() {
+            i += 1;
+        }
+        let st = i;
+        while i < ce && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i > st {
+            words.push((st, i));
+        }
+    }
+    let edge = |c: char| matches!(c, '.' | ':' | '!' | ',' | ';' | '?' | '%' | '+' | '=' | '-' | '/' | '"' | '\'' | '\u{2026}');
+    let mut toks: Vec<(usize, usize, String, bool)> = Vec::new();
+    let mut any_ar = false;
+    for (st, en) in words {
+        let w: String = chars[st..en].iter().collect();
+        let is_ar = base_rtl && w.chars().any(is_ar_letter);
+        if !is_ar {
+            toks.push((st, en, w, false));
+            continue;
+        }
+        any_ar = true;
+        let chs: Vec<char> = w.chars().collect();
+        let mut a = 0usize;
+        let mut b = chs.len();
+        while a < b && edge(chs[a]) {
+            a += 1;
+        }
+        while b > a && edge(chs[b - 1]) {
+            b -= 1;
+        }
+        if a == b {
+            toks.push((st, en, w, false));
+            continue;
+        }
+        for k in 0..a {
+            toks.push((st + k, st + k + 1, chs[k].to_string(), false));
+        }
+        if b > a {
+            toks.push((st + a, st + b, chs[a..b].iter().collect(), true));
+        }
+        for k in (b..chs.len()).rev() {
+            toks.push((st + k, st + k + 1, chs[k].to_string(), false));
+        }
+    }
+    if base_rtl && any_ar {
+        toks.reverse();
+    }
+    toks
+}
+
+fn field_layout_compute(ui: &egui::Ui, text: &str, font: &FontId, max_w: f32, rtl: bool) -> FField {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let max_w = max_w.max(40.0);
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        while i < n && chars[i].is_whitespace() {
+            i += 1;
+        }
+        let st = i;
+        while i < n && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i > st {
+            words.push((st, i));
+        }
+    }
+    if words.is_empty() {
+        return FField { lines: vec![FLine { toks: Vec::new(), width: 0.0, cstart: 0, cend: 0 }], nchars: n };
+    }
+    let sp_w = field_text_w(ui, font, " ");
+    let en_w = field_text_w(ui, font, "\u{2002}");
+    // greedy wrap (logical words)
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut cur: Vec<(usize, usize)> = Vec::new();
+    let mut cur_w = 0.0_f32;
+    let mut flush = |cur: &mut Vec<(usize, usize)>, ranges: &mut Vec<(usize, usize)>| {
+        if let (Some(f), Some(l)) = (cur.first(), cur.last()) {
+            ranges.push((f.0, l.1));
+        }
+        cur.clear();
+    };
+    for (ws, we) in words {
+        let w: String = chars[ws..we].iter().collect();
+        let ww = field_text_w(ui, font, &w);
+        if cur.is_empty() {
+            if ww <= max_w {
+                cur.push((ws, we));
+                cur_w = ww;
+            } else {
+                // hard-split a word wider than the whole line
+                let mut chunk_len = 0usize;
+                let mut cst = ws;
+                let mut cw = 0.0_f32;
+                for (k, ch) in chars[ws..we].iter().enumerate() {
+                    let chw = field_text_w(ui, font, &ch.to_string());
+                    if cw + chw > max_w && chunk_len > 0 {
+                        ranges.push((cst, ws + k));
+                        chunk_len = 0;
+                        cw = 0.0;
+                        cst = ws + k;
+                    }
+                    chunk_len += 1;
+                    cw += chw;
+                }
+                if chunk_len > 0 {
+                    cur.push((cst, we));
+                    cur_w = cw;
+                }
             }
+        } else if cur_w + sp_w + ww <= max_w {
+            cur.push((ws, we));
+            cur_w += sp_w + ww;
         } else {
-            p.text(Pos2::new(rect.left(), rect.top() + 11.0), Align2::LEFT_CENTER, hint, font.clone(), c.muted);
-            if blink {
-                p.rect_filled(Rect::from_min_size(Pos2::new(rect.left(), rect.top() + 1.0), Vec2::new(2.0, 20.0)), CornerRadius::same(1), c.accent);
+            flush(&mut cur, &mut ranges);
+            if ww <= max_w {
+                cur.push((ws, we));
+                cur_w = ww;
+            } else {
+                let mut chunk_len = 0usize;
+                let mut cst = ws;
+                let mut cw = 0.0_f32;
+                for (k, ch) in chars[ws..we].iter().enumerate() {
+                    let chw = field_text_w(ui, font, &ch.to_string());
+                    if cw + chw > max_w && chunk_len > 0 {
+                        ranges.push((cst, ws + k));
+                        chunk_len = 0;
+                        cw = 0.0;
+                        cst = ws + k;
+                    }
+                    chunk_len += 1;
+                    cw += chw;
+                }
+                if chunk_len > 0 {
+                    cur.push((cst, we));
+                    cur_w = cw;
+                }
             }
         }
-        let _ = hw;
-        return;
     }
-    let total = lines.len().max(1);
-    let start = total.saturating_sub(show_lines);
-    let mut last_w = 0.0_f32;
-    for (k, ln) in lines.iter().skip(start).take(show_lines).enumerate() {
-        let v = T(ln);
-        let w = ui.fonts_mut(|f| f.layout_no_wrap(v.clone(), font.clone(), c.text).size().x);
-        let y = rect.top() + 11.0 + k as f32 * 22.0;
-        if rtl {
-            p.text(Pos2::new(rect.right(), y), Align2::RIGHT_CENTER, v, font.clone(), c.text);
-        } else {
-            p.text(Pos2::new(rect.left(), y), Align2::LEFT_CENTER, v, font.clone(), c.text);
+    flush(&mut cur, &mut ranges);
+    if ranges.is_empty() {
+        ranges.push((0, 0));
+    }
+    // visual tokens per line (relative x from the visual start of the line)
+    let mut lines: Vec<FLine> = Vec::new();
+    for (cs, ce) in ranges {
+        let raw = field_line_tokens(&chars, cs, ce, rtl);
+        let mut toks: Vec<FTok> = Vec::new();
+        let mut x = 0.0_f32;
+        let mut prev_punct = false;
+        let mut prev_tok: Option<String> = None;
+        for (j, (ls, le, s, trtl)) in raw.into_iter().enumerate() {
+            let punct = vis_is_punct_tok(&s);
+            if j > 0 && !punct && !prev_punct {
+                let first_ar = s.chars().next().map(is_ar_letter).unwrap_or(false);
+                let prev_ar = prev_tok.as_ref().and_then(|p| p.chars().last()).map(is_ar_letter).unwrap_or(false);
+                x += if first_ar && prev_ar { en_w } else { sp_w };
+            }
+            let w = field_text_w(ui, font, &s);
+            prev_tok = Some(s.clone());
+            toks.push(FTok { ls, le, s, rtl: trtl, x0: x, x1: x + w });
+            x += w;
+            prev_punct = punct;
         }
-        last_w = w;
+        lines.push(FLine { toks, width: x, cstart: cs, cend: ce });
     }
-    if blink {
-        let last_y = rect.top() + 11.0 + (show_lines.saturating_sub(1)) as f32 * 22.0;
-        let cx = if rtl { (rect.right() - last_w - 3.0).max(rect.left()) } else { (rect.left() + last_w + 3.0).min(rect.right() - 2.0) };
-        p.rect_filled(Rect::from_min_size(Pos2::new(cx, last_y - 10.0), Vec2::new(2.0, 20.0)), CornerRadius::same(1), c.accent);
+    FField { lines, nchars: n }
+}
+
+fn field_layout(ui: &egui::Ui, text: &str, font: &FontId, max_w: f32, rtl: bool) -> Arc<FField> {
+    #[derive(Hash, PartialEq, Eq)]
+    struct K {
+        t: String,
+        w: u32,
+        f: u32,
+        r: bool,
+    }
+    static CACHE: OnceLock<Mutex<HashMap<K, Arc<FField>>>> = OnceLock::new();
+    let key = K { t: text.to_string(), w: (max_w.max(40.0) * 2.0).round() as u32, f: (font.size * 10.0).round() as u32, r: rtl };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(48)));
+    if let Ok(m) = cache.lock() {
+        if let Some(hit) = m.get(&key) {
+            return hit.clone();
+        }
+    }
+    let out = Arc::new(field_layout_compute(ui, text, font, max_w, rtl));
+    if let Ok(mut m) = cache.lock() {
+        if m.len() >= 120 {
+            m.clear();
+        }
+        m.insert(key, out.clone());
+    }
+    out
+}
+
+impl FField {
+    fn line_of(&self, c: usize) -> usize {
+        let n = self.lines.len();
+        if n == 0 {
+            return 0;
+        }
+        for (i, l) in self.lines.iter().enumerate() {
+            if c <= l.cend || i + 1 == n {
+                return i;
+            }
+        }
+        0
+    }
+    /// x (relative to the visual start of its line) of the boundary before logical char `k` within `tok`.
+    fn tok_caret_x(&self, ui: &egui::Ui, font: &FontId, chars: &[char], tok: &FTok, k: usize) -> f32 {
+        let len = tok.le.saturating_sub(tok.ls);
+        if k == 0 {
+            return if tok.rtl { tok.x1 } else { tok.x0 };
+        }
+        if k >= len {
+            return if tok.rtl { tok.x0 } else { tok.x1 };
+        }
+        let prefix: String = chars[tok.ls..tok.ls + k].iter().collect();
+        let pw = field_text_w(ui, font, &prefix);
+        if tok.rtl {
+            (tok.x1 - pw).clamp(tok.x0, tok.x1)
+        } else {
+            (tok.x0 + pw).clamp(tok.x0, tok.x1)
+        }
+    }
+    /// (line index, x relative to the visual line start) of the caret at logical char boundary `c`.
+    fn caret_pos(&self, ui: &egui::Ui, font: &FontId, chars: &[char], c: usize) -> (usize, f32) {
+        let c = c.min(self.nchars);
+        let li = self.line_of(c);
+        let Some(line) = self.lines.get(li) else { return (0, 0.0) };
+        for t in &line.toks {
+            if c > t.ls && c < t.le {
+                return (li, self.tok_caret_x(ui, font, chars, t, c - t.ls));
+            }
+            if c == t.le {
+                return (li, if t.rtl { t.x0 } else { t.x1 });
+            }
+        }
+        for t in &line.toks {
+            if c == t.ls {
+                return (li, if t.rtl { t.x1 } else { t.x0 });
+            }
+        }
+        if let Some(t) = line.toks.first() {
+            if c <= line.cstart {
+                return (li, if t.rtl { t.x1 } else { t.x0 });
+            }
+        }
+        if let Some(t) = line.toks.last() {
+            return (li, if t.rtl { t.x0 } else { t.x1 });
+        }
+        (li, 0.0)
+    }
+    /// Logical char index nearest to `rel_x` on line `li`.
+    fn hit_char(&self, ui: &egui::Ui, font: &FontId, chars: &[char], li: usize, rel_x: f32) -> usize {
+        let Some(line) = self.lines.get(li.min(self.lines.len().saturating_sub(1))) else { return 0 };
+        if line.toks.is_empty() {
+            return line.cstart.min(self.nchars);
+        }
+        let mut best_c = line.cstart;
+        let mut best_d = f32::MAX;
+        for t in &line.toks {
+            let len = t.le.saturating_sub(t.ls);
+            for k in 0..=len {
+                let kx = self.tok_caret_x(ui, font, chars, t, k);
+                let d = (rel_x - kx).abs();
+                if d < best_d {
+                    best_d = d;
+                    best_c = t.ls + k;
+                }
+            }
+        }
+        best_c.min(self.nchars)
+    }
+    /// Visual highlight segments (line, rel x0, rel x1) for the logical char range [a, b).
+    fn sel_rects(&self, ui: &egui::Ui, font: &FontId, chars: &[char], a: usize, b: usize) -> Vec<(usize, f32, f32)> {
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        let mut out: Vec<(usize, f32, f32)> = Vec::new();
+        for (li, line) in self.lines.iter().enumerate() {
+            let mut segs: Vec<(f32, f32)> = Vec::new();
+            let mut prev_x1: Option<f32> = None;
+            for t in &line.toks {
+                let len = t.le.saturating_sub(t.ls);
+                if len == 0 {
+                    continue;
+                }
+                let cs = t.ls.max(a);
+                let ce = t.le.min(b);
+                if ce > cs {
+                    // if this selected token follows another selected token, fill the gap (space) between them
+                    if let Some(px) = prev_x1 {
+                        let left = px.min(t.x0);
+                        let right = px.max(t.x0);
+                        if right > left {
+                            segs.push((left, right));
+                        }
+                    }
+                    for k in 0..len {
+                        let cg = t.ls + k;
+                        if cg < cs || cg >= ce {
+                            continue;
+                        }
+                        let xa = self.tok_caret_x(ui, font, chars, t, k);
+                        let xb = self.tok_caret_x(ui, font, chars, t, k + 1);
+                        segs.push((xa.min(xb), xa.max(xb)));
+                    }
+                }
+                prev_x1 = if ce > cs { Some(if t.rtl { t.x0 } else { t.x1 }) } else { None };
+            }
+            if segs.is_empty() {
+                continue;
+            }
+            segs.sort_by(|p, q| p.0.partial_cmp(&q.0).unwrap_or(std::cmp::Ordering::Equal));
+            let mut merged: Vec<(f32, f32)> = Vec::new();
+            for (s, e) in segs {
+                if let Some(last) = merged.last_mut() {
+                    if s <= last.1 + 1.2 {
+                        if e > last.1 {
+                            last.1 = e;
+                        }
+                        continue;
+                    }
+                }
+                merged.push((s, e));
+            }
+            for (s, e) in merged {
+                out.push((li, s, e));
+            }
+        }
+        out
     }
 }
+
+/// Logical char range of the word (non-space run) at/next to char index `c`.
+fn word_range(text: &str, c: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    let mut i = c.min(n);
+    if i >= n || chars[i].is_whitespace() {
+        while i > 0 && chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        if i == 0 {
+            while i < n && chars[i].is_whitespace() {
+                i += 1;
+            }
+            if i >= n {
+                return (0, 0);
+            }
+        } else {
+            i -= 1;
+        }
+    }
+    let mut a = i;
+    while a > 0 && !chars[a - 1].is_whitespace() {
+        a -= 1;
+    }
+    let mut b = i;
+    while b < n && !chars[b].is_whitespace() {
+        b += 1;
+    }
+    (a, b)
+}
+
+/// First visible wrapped line of the composer so the caret line is always shown.
+fn field_start_line(layout: &FField, caret_char: usize, show_lines: usize) -> usize {
+    let total = layout.lines.len().max(1);
+    let cl = layout.line_of(caret_char.min(layout.nchars));
+    let mut start = if cl + 1 > show_lines { cl + 1 - show_lines } else { 0 };
+    let max_start = total.saturating_sub(show_lines);
+    if start > max_start {
+        start = max_start;
+    }
+    start
+}
+
+/// Paints the active input field: wrapped tokens, selection highlight, caret and hint.
+/// `sel` is the native selection in UTF-16 units (None = draw the caret at the end, no selection).
+fn paint_field(
+    ui: &egui::Ui,
+    rect: Rect,
+    text: &str,
+    layout: &FField,
+    chars: &[char],
+    sel: Option<(usize, usize)>,
+    active: bool,
+    caret_solid: bool,
+    rtl: bool,
+    c: Pal,
+    t: f64,
+    font: FontId,
+    hint: &str,
+    show_lines: usize,
+    single_line: bool,
+) {
+    let p = ui.painter().with_clip_rect(rect);
+    let line_h = 22.0_f32;
+    let n_u16 = utf16_len(text);
+    let (s_u, e_u) = sel.unwrap_or((n_u16, n_u16));
+    let (mut sc, mut ec) = (utf16_to_char_idx(text, s_u.min(e_u)), utf16_to_char_idx(text, s_u.max(e_u)));
+    let n = layout.nchars;
+    if sc > n {
+        sc = n;
+    }
+    if ec > n {
+        ec = n;
+    }
+    let caret_char = if sel.is_some() { utf16_to_char_idx(text, e_u).min(n) } else { n };
+    let blink = caret_solid || ((t * 1.4) as i64) % 2 == 0;
+    if text.is_empty() {
+        let h = T(hint);
+        let hw = ui.fonts_mut(|f| f.layout_no_wrap(h.clone(), font.clone(), c.muted).size().x);
+        let hx = if rtl { rect.right() - hw } else { rect.left() };
+        p.text(Pos2::new(hx, rect.top() + 11.0), if rtl { Align2::LEFT_CENTER } else { Align2::LEFT_CENTER }, h, font.clone(), c.muted);
+        if active && blink {
+            let cx = if rtl { (rect.right() - 2.0).max(rect.left()) } else { rect.left() + 0.5 };
+            p.rect_filled(Rect::from_min_size(Pos2::new(cx, rect.top() + 1.5), Vec2::new(2.0, 19.0)), CornerRadius::same(1), c.accent);
+        }
+        return;
+    }
+    let total = layout.lines.len().max(1);
+    let start_line = if single_line { 0 } else { field_start_line(layout, caret_char, show_lines) };
+    // keep the caret visible in single-line fields by shifting the text when needed
+    let mut shift = 0.0_f32;
+    if single_line {
+        if let Some(l0) = layout.lines.first() {
+            let (cl, cx) = layout.caret_pos(ui, &font, chars, caret_char);
+            if cl == 0 && l0.width > rect.width() - 6.0 {
+                let base = if rtl { rect.right() - l0.width } else { rect.left() };
+                let cxp = base + cx;
+                if cxp > rect.right() - 4.0 {
+                    shift = (rect.right() - 4.0) - cxp;
+                } else if cxp < rect.left() + 4.0 {
+                    shift = (rect.left() + 4.0) - cxp;
+                }
+            }
+        }
+    }
+    let line_x = |width: f32| -> f32 { (if rtl { rect.right() - width } else { rect.left() }) + shift };
+    // selection highlight
+    if ec > sc {
+        let sel_col = c.accent.gamma_multiply(0.26);
+        for (li, sx0, sx1) in layout.sel_rects(ui, &font, chars, sc, ec) {
+            if li < start_line || li >= start_line + show_lines || li >= total {
+                continue;
+            }
+            let lx = line_x(layout.lines[li].width);
+            let ly = rect.top() + (li - start_line) as f32 * line_h;
+            p.rect_filled(
+                Rect::from_min_max(Pos2::new(lx + sx0 - 1.0, ly + 1.5), Pos2::new(lx + sx1 + 1.0, ly + 20.5)),
+                CornerRadius::same(4),
+                sel_col,
+            );
+        }
+    }
+    // tokens
+    let first = start_line.min(total.saturating_sub(1));
+    for li in first..(start_line + show_lines).min(total) {
+        let line = &layout.lines[li];
+        let lx = line_x(line.width);
+        let ly = rect.top() + (li - start_line) as f32 * line_h;
+        for tk in &line.toks {
+            let g = ui.fonts_mut(|f| f.layout_no_wrap(tk.s.clone(), font.clone(), c.text));
+            p.galley(Pos2::new(lx + tk.x0, ly + 1.0), g, c.text);
+        }
+    }
+    // caret
+    if active && blink {
+        let (cl, cx) = layout.caret_pos(ui, &font, chars, caret_char);
+        if cl >= start_line && cl < start_line + show_lines && cl < total {
+            let lx = line_x(layout.lines[cl].width);
+            let ly = rect.top() + (cl - start_line) as f32 * line_h;
+            let x = (lx + cx).clamp(rect.left() + 0.5, rect.right() - 2.5);
+            p.rect_filled(Rect::from_min_size(Pos2::new(x - 1.0, ly + 1.5), Vec2::new(2.0, 19.0)), CornerRadius::same(1), c.accent);
+        }
+    }
+}
+
+impl MobileApp {
+    fn ft_text(&self, tgt: FieldTarget) -> &str {
+        match tgt {
+            FieldTarget::Composer => &self.input,
+            FieldTarget::Rename => &self.rename_text,
+        }
+    }
+
+    /// Open the device keyboard for the composer (or the IP field) with the caret at `caret_u16`
+    /// (UTF-16 units) — or at the end when None.
+    fn open_ime_at(&mut self, target_ip: bool, caret_u16: Option<usize>) {
+        if self.locked {
+            return;
+        }
+        self.kb_open = true;
+        self.kb_target_ip = target_ip;
+        self.kb_target_rename = false;
+        self.field_menu = false;
+        self.field_press = None;
+        self.field_dragging = false;
+        let cur = if target_ip { self.ip_input.clone() } else { self.input.clone() };
+        let n = utf16_len(&cur);
+        let c = caret_u16.unwrap_or(n).min(n);
+        self.ime_push_text(&cur, c, c);
+        abridge::show_keyboard();
+        self.kb_anim_until = Some(Instant::now() + Duration::from_millis(620));
+        if !target_ip {
+            self.ip_focus = false;
+        }
+    }
+    fn open_ime(&mut self, target_ip: bool) {
+        self.open_ime_at(target_ip, None);
+    }
+
+    fn open_ime_rename_at(&mut self, caret_u16: Option<usize>) {
+        if self.locked || !self.rename_open {
+            return;
+        }
+        self.kb_open = true;
+        self.kb_target_ip = false;
+        self.kb_target_rename = true;
+        self.rename_open_at = Instant::now();
+        self.field_menu = false;
+        self.field_press = None;
+        self.field_dragging = false;
+        let cur = self.rename_text.clone();
+        let n = utf16_len(&cur);
+        let c = caret_u16.unwrap_or(n).min(n);
+        self.ime_push_text(&cur, c, c);
+        abridge::show_keyboard();
+        self.kb_anim_until = Some(Instant::now() + Duration::from_millis(620));
+    }
+
+    /// Replace the field text programmatically and push it (with the caret) to the native EditText.
+    fn field_apply(&mut self, tgt: FieldTarget, raw: String, caret_char: usize) {
+        let clean: String = match tgt {
+            FieldTarget::Composer => raw.chars().filter(|ch| *ch != '\n' && *ch != '\r').take(3000).collect(),
+            FieldTarget::Rename => raw.chars().filter(|ch| *ch != '\n' && *ch != '\r').take(48).collect(),
+        };
+        let cc = caret_char.min(clean.chars().count());
+        let u = char_to_utf16_idx(&clean, cc);
+        match tgt {
+            FieldTarget::Composer => self.input = clean.clone(),
+            FieldTarget::Rename => self.rename_text = clean.clone(),
+        }
+        self.field_menu = false;
+        self.ime_push_text(&clean, u, u);
+    }
+}
+
+/// Pointer handling for a focused text field: tap places the caret, drag selects, long-press /
+/// double-tap selects a word and opens the selection menu. Works for the composer and rename field.
+#[allow(clippy::too_many_arguments)]
+fn handle_field_gestures(
+    app: &mut MobileApp,
+    ui: &egui::Ui,
+    rect: Rect,
+    layout: &FField,
+    text: &str,
+    chars: &[char],
+    rtl: bool,
+    font: &FontId,
+    start_line: usize,
+    tgt: FieldTarget,
+) {
+    let ctx = ui.ctx().clone();
+    let _ = ui.interact(rect, ui.id().with(("field_gestures", tgt as u8)), Sense::click_and_drag());
+    let line_h = 22.0_f32;
+    let active_target = app.kb_open
+        && match tgt {
+            FieldTarget::Composer => !app.kb_target_ip && !app.kb_target_rename,
+            FieldTarget::Rename => app.kb_target_rename,
+        };
+    let n = layout.nchars;
+    let now = Instant::now();
+    let (pressed_now, down, released_now, ppos) = ui.input(|i| {
+        (
+            i.pointer.any_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.any_released(),
+            i.pointer.interact_pos().or(i.pointer.latest_pos()),
+        )
+    });
+    let pos_to_char = |pos: Pos2| -> usize {
+        if layout.lines.is_empty() {
+            return 0;
+        }
+        let rel_y = (pos.y - rect.top()).max(0.0);
+        let li_vis = (rel_y / line_h).floor() as usize;
+        let li = (start_line + li_vis).min(layout.lines.len().saturating_sub(1));
+        let lx = if rtl { rect.right() - layout.lines[li].width } else { rect.left() };
+        let rel_x = pos.x - lx;
+        // when the pointer is far outside the line box, clamp to the nearest line end
+        let rel_x = if rel_x < -6.0 {
+            if rtl { layout.lines[li].width + 6.0 } else { -6.0 }
+        } else if rel_x > layout.lines[li].width + 6.0 {
+            if rtl { -6.0 } else { layout.lines[li].width + 6.0 }
+        } else {
+            rel_x
+        };
+        layout.hit_char(ui, font, chars, li, rel_x).min(n)
+    };
+    if pressed_now {
+        if let Some(p) = ppos {
+            if rect.contains(p) || rect.expand2(Vec2::new(0.0, 6.0)).contains(p) {
+                let c = pos_to_char(p);
+                let u = char_to_utf16_idx(text, c);
+                // if the soft keyboard was dismissed with the system Back button, a tap re-opens it
+                let kb_live = app.ime_dp > 1.0 || app.kb_anim_until.map(|t| now < t).unwrap_or(false);
+                let was_active = active_target && kb_live;
+                let dbl = was_active
+                    && app
+                        .field_last_tap
+                        .map(|(t0, p0)| now.duration_since(t0) < Duration::from_millis(330) && (p0 - p).length() < 46.0)
+                        .unwrap_or(false);
+                app.field_press = Some((now, p, u));
+                app.field_dragging = false;
+                app.field_moved_drag = false;
+                app.field_menu = false;
+                if !was_active {
+                    match tgt {
+                        FieldTarget::Composer => app.open_ime_at(false, Some(u)),
+                        FieldTarget::Rename => app.open_ime_rename_at(Some(u)),
+                    }
+                    app.field_last_tap = Some((now, p));
+                } else if dbl {
+                    let (a, b) = word_range(text, c);
+                    if b > a {
+                        let ua = char_to_utf16_idx(text, a);
+                        let ub = char_to_utf16_idx(text, b);
+                        app.ime_push_selection(ua, ub);
+                        app.ime_sel_anchor = ua;
+                        app.field_press = Some((now, p, ua));
+                        app.field_long_at = Some(now);
+                        app.field_menu = true;
+                    }
+                    app.field_last_tap = None;
+                    app.field_dragging = false;
+                } else {
+                    app.ime_push_selection(u, u);
+                    app.field_last_tap = Some((now, p));
+                    app.ime_sel_anchor = u;
+                }
+            }
+        }
+    } else if down {
+        if let Some((t0, p0, anchor_u16)) = app.field_press {
+            let p = ppos.unwrap_or(p0);
+            let moved = (p - p0).length();
+            let held = now.duration_since(t0);
+            if !app.field_dragging && moved > 16.0 && held < Duration::from_millis(420) {
+                // drag-select right away (desktop-like) — anchor at the press position
+                app.field_dragging = true;
+                app.field_moved_drag = true;
+                app.field_menu = false;
+                app.ime_sel_anchor = anchor_u16;
+                app.field_long_at = None;
+            } else if app.field_dragging && !app.field_moved_drag && moved > 10.0 {
+                // long-press selection is being extended by dragging
+                app.field_moved_drag = true;
+            }
+            if app.field_dragging {
+                // only push a new selection when the finger actually moved — holding still after
+                // long-press must keep the selected word intact
+                if app.field_moved_drag {
+                    let c = pos_to_char(p);
+                    let u = char_to_utf16_idx(text, c);
+                    let a = app.ime_sel_anchor;
+                    if (a, u) != (app.ime_sel_start, app.ime_sel_end) {
+                        app.ime_push_selection(a, u);
+                    }
+                }
+                ctx.request_repaint_after(Duration::from_millis(40));
+            } else {
+                let long_fired = app.field_long_at == Some(t0);
+                if held > Duration::from_millis(420) && moved < 16.0 && !long_fired {
+                    // long press: select the word under the finger (or just open the menu on empty
+                    // text so Paste is reachable) and arm drag-extend from the anchor
+                    let c = pos_to_char(p0);
+                    let (a, b) = word_range(text, c);
+                    if b > a {
+                        let ua = char_to_utf16_idx(text, a);
+                        let ub = char_to_utf16_idx(text, b);
+                        app.ime_push_selection(ua, ub);
+                        app.ime_sel_anchor = ua;
+                        app.field_menu = true;
+                        app.field_last_tap = None;
+                    } else {
+                        app.field_menu = true;
+                    }
+                    app.field_dragging = true;
+                    app.field_long_at = Some(t0);
+                } else if !long_fired {
+                    // repaint when the long-press timer matures
+                    let remain = Duration::from_millis(420).saturating_sub(held);
+                    ctx.request_repaint_after(remain.max(Duration::from_millis(16)));
+                }
+            }
+        }
+    } else if released_now {
+        if let Some((t0, _p0, _a)) = app.field_press.take() {
+            let was_drag = app.field_dragging;
+            app.field_dragging = false;
+            app.field_long_at = None;
+            let has_sel = app.ime_sel_start != app.ime_sel_end;
+            if was_drag {
+                app.field_menu = has_sel || app.field_menu;
+            } else if !has_sel {
+                app.field_menu = false;
+            }
+            let _ = t0;
+        }
+    }
+    // a press anywhere else closes the selection menu (handled inside the menu itself too)
+    if pressed_now && app.field_menu {
+        if let Some(p) = ppos {
+            if !rect.contains(p) {
+                // keep open only if the press is on the menu bar (checked in draw_field_menu via stored rect)
+                if let Some(mr) = app.field_menu_rect {
+                    if !mr.contains(p) {
+                        app.field_menu = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Floating Copy / Cut / Paste / Select all / Clear bar for the selected text.
+fn draw_field_menu(app: &mut MobileApp, ui: &mut egui::Ui, anchor: Rect, rtl: bool, c: Pal, _t: f64) {
+    if !app.field_menu {
+        app.field_menu_rect = None;
+        return;
+    }
+    let tgt = if app.kb_target_rename { FieldTarget::Rename } else { FieldTarget::Composer };
+    if !app.kb_open || app.locked {
+        app.field_menu = false;
+        app.field_menu_rect = None;
+        return;
+    }
+    let text = app.ft_text(tgt).to_string();
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let (s_u, e_u) = (app.ime_sel_start.min(app.ime_sel_end), app.ime_sel_start.max(app.ime_sel_end));
+    let mut sc = utf16_to_char_idx(&text, s_u).min(n);
+    let mut ec = utf16_to_char_idx(&text, e_u).min(n);
+    if sc > ec {
+        std::mem::swap(&mut sc, &mut ec);
+    }
+    let has_sel = ec > sc;
+    let font = medium(13.5);
+    let mut items: Vec<(&'static str, &'static str, u8)> = Vec::new();
+    if has_sel {
+        items.push(("Cut", "قص", 1));
+        items.push(("Copy", "نسخ", 2));
+    }
+    items.push(("Paste", "لصق", 3));
+    if n > 0 {
+        items.push(("Select all", "تحديد الكل", 4));
+        items.push(("Clear", "مسح", 5));
+    }
+    if items.is_empty() {
+        app.field_menu = false;
+        app.field_menu_rect = None;
+        return;
+    }
+    let labs: Vec<String> = items.iter().map(|(en, ar, _)| T(tr(en, ar))).collect();
+    let mut widths: Vec<f32> = Vec::new();
+    let mut total_w = 12.0_f32;
+    for l in &labs {
+        let tw = ui.fonts_mut(|f| f.layout_no_wrap(l.clone(), font.clone(), c.text).size().x);
+        let w = tw + 26.0;
+        widths.push(w);
+        total_w += w + 6.0;
+    }
+    total_w -= 6.0;
+    let screen = ui.ctx().content_rect();
+    let h = 38.0_f32;
+    let mut x0 = (anchor.center().x - total_w * 0.5).clamp(screen.left() + 8.0, (screen.right() - total_w - 8.0).max(screen.left() + 8.0));
+    let mut y0 = anchor.top() - h - 10.0;
+    if y0 < screen.top() + 70.0 {
+        y0 = anchor.bottom() + 10.0;
+    }
+    let bar = Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(total_w, h));
+    app.field_menu_rect = Some(bar);
+    let p = ui.painter().clone();
+    p.rect_filled(bar.translate(Vec2::new(0.0, 2.0)), CornerRadius::same(19), Color32::from_black_alpha(70));
+    p.rect_filled(bar, CornerRadius::same(19), c.surf2);
+    p.rect_stroke(bar, CornerRadius::same(19), Stroke::new(1.0, c.border_hi), egui::StrokeKind::Inside);
+    let mut action: u8 = 0;
+    for (i, (lab_w, item)) in widths.iter().zip(items.iter()).enumerate() {
+        let lw = *lab_w;
+        let (cy0, cx0) = if rtl { (y0 + 5.0, x0 + 6.0) } else { (y0 + 5.0, x0 + 6.0) };
+        let lx = cx0 + widths.iter().take(i).map(|w| w + 6.0).sum::<f32>();
+        let pill = Rect::from_min_size(Pos2::new(lx, cy0), Vec2::new(lw, h - 10.0));
+        let r = tap(ui, pill, ("fieldmenu", item.2, i));
+        let hv = r.hovered() || r.is_pointer_button_down_on();
+        let danger = item.2 == 5 || item.2 == 1;
+        let bg = if hv { if danger { c.err_bg } else { c.accent_bg } } else { Color32::TRANSPARENT };
+        if hv {
+            p.rect_filled(pill, CornerRadius::same(14), bg);
+        }
+        let col = if item.2 == 5 { if hv { c.red } else { c.muted } } else if hv || (item.2 == 2 || item.2 == 3) { c.accent } else { c.text };
+        p.text(pill.center(), Align2::CENTER_CENTER, labs[i].clone(), font.clone(), col);
+        if r.clicked() {
+            action = item.2;
+        }
+    }
+    // dismiss when pressing outside the bar / anchor
+    if ui.input(|i| i.pointer.any_pressed()) {
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())) {
+            if !bar.contains(pos) && !anchor.contains(pos) {
+                app.field_menu = false;
+                app.field_menu_rect = None;
+            }
+        }
+    }
+    if action == 0 {
+        return;
+    }
+    let seg: String = if ec > sc { chars[sc..ec].iter().collect() } else { String::new() };
+    match action {
+        1 => {
+            // Cut
+            if !seg.is_empty() {
+                abridge::clipboard_set(&seg);
+                let new_text: String = chars[..sc].iter().chain(chars[ec..].iter()).collect();
+                app.field_apply(tgt, new_text, sc);
+                app.toast(msg("Cut", "تم القص"));
+            }
+        }
+        2 => {
+            // Copy
+            if !seg.is_empty() {
+                abridge::clipboard_set(&seg);
+                app.toast(msg("Copied", "تم النسخ"));
+            }
+            app.field_menu = false;
+        }
+        3 => {
+            // Paste (replace the selection / insert at the caret)
+            let raw = abridge::clipboard_get();
+            let clip: String = raw.chars().map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch }).collect();
+            if !clip.is_empty() || ec > sc {
+                let new_text: String = chars[..sc].iter().chain(clip.chars().collect::<Vec<char>>().iter()).chain(chars[ec..].iter()).collect();
+                let caret = sc + clip.chars().count();
+                app.field_apply(tgt, new_text, caret);
+                app.toast(msg("Pasted", "تم اللصق"));
+            }
+        }
+        4 => {
+            // Select all
+            let all = utf16_len(&text);
+            app.ime_push_selection(0, all);
+        }
+        5 => {
+            // Clear
+            app.field_apply(tgt, String::new(), 0);
+        }
+        _ => {}
+    }
+}
+
 
 fn model_display(key: &str) -> &'static str {
     for m in MODELS.iter() {
@@ -3607,7 +4522,7 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
     let margin_x = 14.0_f32;
     let col_w = w - margin_x * 2.0;
     let kb_down = ime > 1.0;
-    let box_h = composer_box_height(ui, app, w - 20.0);
+    let box_h = composer_box_height(ui, app, w - 20.0, rtl);
     let comp_bottom = screen.bottom() - if kb_down { ime + 6.0 } else { safe_bottom };
     let comp_top = comp_bottom - box_h;
     let chat_rect = Rect::from_min_max(Pos2::new(screen.left(), chat_top), Pos2::new(screen.right(), comp_top - 2.0));
@@ -3787,29 +4702,34 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
 
     // ---- composer ----
     let box_rect = Rect::from_min_max(Pos2::new(screen.left() + 10.0, comp_top), Pos2::new(screen.right() - 10.0, comp_bottom));
-    let field_active = app.kb_open && !app.kb_target_ip;
+    let field_active = app.kb_open && !app.kb_target_ip && !app.kb_target_rename;
     p.rect_filled(box_rect, CornerRadius::same(26), c.comp_bg);
     p.rect_stroke(box_rect, CornerRadius::same(26), Stroke::new(1.0, if field_active { c.accent_soft } else { c.comp_border }), egui::StrokeKind::Inside);
 
     let inner_w = (box_rect.width() - 36.0).max(80.0);
     let text_font = reg(16.5);
-    let input_lines = wrap_logical(ui, &app.input, text_font.clone(), inner_w);
-    let show_lines = input_lines.len().clamp(1, 3);
+    let input_field = field_layout(ui, &app.input, &text_font, inner_w, rtl);
+    let show_lines = input_field.lines.len().clamp(1, 3);
     let text_h = show_lines as f32 * 22.0;
     let text_rect = Rect::from_min_max(Pos2::new(box_rect.left() + 18.0, box_rect.top() + 12.0), Pos2::new(box_rect.right() - 18.0, box_rect.top() + 12.0 + text_h));
 
     #[cfg(target_os = "android")]
     {
-        // default device keyboard: the field is painted here and mirrored to the hidden native EditText
-        let field_tap = tap(ui, text_rect, "composer_tap");
-        if field_tap.clicked() {
-            app.open_ime(false);
-        }
-        paint_composer_field(ui, text_rect, &app.input, &input_lines, show_lines, rtl, field_active, c, t, text_font.clone());
+        // rich device-keyboard field: the hidden native EditText is the source of truth, Rust paints
+        // tokens + selection + caret and handles tap / drag-select / long-press / double-tap + menu.
         if app.focus_composer {
             app.focus_composer = false;
             app.open_ime(false);
         }
+        let in_chars: Vec<char> = app.input.chars().collect();
+        let caret_u16 = if field_active { app.ime_sel_end } else { utf16_len(&app.input) };
+        let caret_char = utf16_to_char_idx(&app.input, caret_u16);
+        let start_line = field_start_line(&input_field, caret_char, show_lines);
+        let in_snapshot = app.input.clone();
+        handle_field_gestures(app, ui, text_rect, &input_field, &in_snapshot, &in_chars, rtl, &text_font, start_line, FieldTarget::Composer);
+        let sel_now = if field_active { Some((app.ime_sel_start, app.ime_sel_end)) } else { None };
+        paint_field(ui, text_rect, &app.input, &input_field, &in_chars, sel_now, field_active, app.field_dragging, rtl, c, t, text_font.clone(), tr("Describe the image…", "اوصف الصورة…"), show_lines, false);
+        draw_field_menu(app, ui, box_rect, rtl, c, t);
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -3840,8 +4760,27 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
     // plus button (reading-start side)
     let plus_c = Pos2::new(if rtl { box_rect.right() - 28.0 } else { box_rect.left() + 28.0 }, row_cy);
     let plus_rect = Rect::from_center_size(plus_c, Vec2::splat(34.0));
-    // [+] button: does nothing for now
-    let _ = icon_btn(ui, plus_rect, IC_PLUS, 19.0, c.text, true, c);
+    // leading button: Clear (X) while the prompt has text, + otherwise
+    let can_clear = !app.input.is_empty();
+    let lead = icon_btn(
+        ui,
+        plus_rect,
+        if can_clear { IC_X } else { IC_PLUS },
+        if can_clear { 17.0 } else { 19.0 },
+        if can_clear { c.text } else { c.muted.gamma_multiply(0.6) },
+        true,
+        c,
+    );
+    if can_clear && lead.clicked() {
+        app.input.clear();
+        app.field_menu = false;
+        app.ime_sel_start = 0;
+        app.ime_sel_end = 0;
+        #[cfg(target_os = "android")]
+        if app.kb_open && !app.kb_target_ip && !app.kb_target_rename {
+            app.ime_push_text("", 0, 0);
+        }
+    }
     // chips: model + size
     let font = reg(13.5);
     let model_label = if app.models_known && app.avail.is_empty() {
@@ -4470,6 +5409,11 @@ fn draw_settings_sheet(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, s
                     }
                     app.conn = Conn::default();
                     app.ip_input.clear();
+                    if app.kb_open && app.kb_target_ip {
+                        app.ime_sel_start = 0;
+                        app.ime_sel_end = 0;
+                        app.ime_push_text("", 0, 0);
+                    }
                     app.toast(msg("PC forgotten — searching again…", "تم نسيان الحاسوب — جارٍ البحث من جديد…"));
                 } else if let Ok(mut cmd) = net_cmd().lock() {
                     cmd.rediscover = true;
@@ -5059,11 +6003,14 @@ fn draw_rename_dialog(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, im
         let tt = ui.input(|i| i.time);
         #[cfg(target_os = "android")]
         {
-            let ft = tap(ui, field, "rename_field_tap");
-            if ft.clicked() {
-                app.open_ime_rename();
-            }
-            draw_custom_field(ui, fr, &app.rename_text, tr("Chat name…", "اسم المحادثة…"), rtl, field_active, c, tt, 16.0);
+            let ren_font = reg(16.0);
+            let ren_snap = app.rename_text.clone();
+            let ren_chars: Vec<char> = ren_snap.chars().collect();
+            let fld = field_layout(ui, &ren_snap, &ren_font, fr.width(), rtl);
+            let sel_now = if field_active { Some((app.ime_sel_start, app.ime_sel_end)) } else { None };
+            handle_field_gestures(app, ui, fr, &fld, &ren_snap, &ren_chars, rtl, &ren_font, 0, FieldTarget::Rename);
+            paint_field(ui, fr, &app.rename_text, &fld, &ren_chars, sel_now, field_active, app.field_dragging, rtl, c, tt, ren_font.clone(), tr("Chat name…", "اسم المحادثة…"), 1, true);
+            draw_field_menu(app, ui, field, rtl, c, tt);
         }
         #[cfg(not(target_os = "android"))]
         {
