@@ -1,4 +1,4 @@
-# OpenStudio Mobile for Android — v1.0.1 (100% Rust + tiny JNI bridge)
+# OpenStudio Mobile for Android — v1.1.0 (100% Rust + tiny JNI bridge)
 
 Android client for the **OpenStudio PC** desktop app. Images are generated on the PC's local models
 over Wi‑Fi (LAN only); the phone is the remote front-end and keeps a local library of everything you
@@ -9,8 +9,27 @@ create. Created by **mdc385 (Xoventic)**.
   `src/abridge_android.rs` + `android/java/com/openstudio/mobile/Bridge.java`, `KeepAliveService.java`
 - `build_apk.py` — compiles Bridge.java with javac + d8 (`classes.dex`), links resources with aapt2,
   packages both ABIs (arm64-v8a + x86_64), aligns and signs with apksigner
-  → `..\dist\android\OpenStudio-1.0.1.apk` (versionCode 8)
+  → `..\dist\android\OpenStudio-1.1.0.apk` (versionCode 9)
 - `debug.keystore` — local debug signing key (created automatically by `build_apk.py` if missing)
+
+## Requirements
+- **Android 7.0 (API 24) and newer** (minSdk 24, NDK target API 24). Older devices without Vulkan fall back to the GLES backend.
+- Wi‑Fi on the same network as the PC running OpenStudio.
+
+## Home-screen widgets
+Two widgets (long-press the home screen → *Widgets* → *OpenStudio*):
+- **OpenStudio Quick** (4×2) — app icon, current model, live connection status (`● PC connected` green / `○ Searching for PC` amber) and three buttons:
+  **+ Create** → opens a new chat with the keyboard up · **Voice** → starts voice dictation immediately · **Library** → opens your image gallery.
+  Tapping the card itself opens the app. The status + model are pushed by the app whenever the connection or selected model changes (`Bridge.updateWidgetStatus`), so the widget is always in sync.
+- **OpenStudio Recent** (3×2) — shows the newest generated image (decoded small, cropped and rounded for RemoteViews), refreshed automatically each time a generation is saved; tap to open the Library. Shows the app icon + “No images yet” before your first image.
+- Widget buttons go through a tiny invisible `WidgetActionActivity` that stores the action for the Rust UI (`Bridge.setPendingAction`) and brings the app task to the front — works for a cold start and while the app is already open.
+- Widget code (`Widgets.java`, `QuickWidgetProvider`, `RecentWidgetProvider`) is fully wrapped in try/catch so a widget can never crash the app.
+
+## Voice → text (dictation)
+- Tap the **microphone button** in the composer (bottom corner, replaces the send arrow while the prompt is empty) or the widget's **Voice** button.
+- While listening: the mic button turns accent-coloured and pulses, and a pill above the composer shows `Listening… speak now`, then live partial words as you speak (or `Recognizing…` while the result is finalized). Tap the mic again to stop.
+- The final text is inserted into the composer prompt (English → `en-US`, Arabic → `ar-SA`). The first use asks for the **microphone** permission; if no speech recognizer exists on the device, or there is no network, or nothing was understood, a clear toast explains what happened. There is also a 22 s safety timeout so the mic can never get stuck on “listening”.
+- Implemented with Android's `SpeechRecognizer` (`Bridge.startVoice/stopVoice`); results are delivered to Rust through the registered native callback `nativeVoice(kind, text)`.
 
 ## Features
 - **Opens straight into the app** — no passcode / lock screen (the LAN protocol still authenticates
@@ -43,6 +62,7 @@ create. Created by **mdc385 (Xoventic)**.
 - **Dark + Light themes**, **English + العربية (RTL, IBM Plex Sans Arabic)**.
 - **Settings sheet**: theme, language, animations toggle, PC connection status/ping, *Find PC again*,
   *Forget this PC*, manual IP connect, traffic stats, **Update**, **About**.
+- **Stability & older Android**: release builds unwind on panic (logged + recovered, never killed silently), the job thread converts any unexpected error into a clean “try again” message, the network + thumbnail worker threads self-heal, `largeHeap` is enabled for low-RAM phones, and the app targets **Android 7.0+** with GLES fallback.
 - **Updates**: the app checks the latest release of `github.com/mdc385/OpenStudio` a few
   seconds after launch (and on *Settings → Update*). When a newer version exists the Update button
   turns accent-colored (`Update v1.0.x`), a toast announces it, and tapping it opens the GitHub
@@ -66,7 +86,7 @@ create. Created by **mdc385 (Xoventic)**.
 
 ## Install
 1. Keep **OpenStudio on the PC** open (LAN server on port `8765`, discovery UDP `45678`).
-2. Install `OpenStudio-1.0.1.apk` (`adb install -r …`).
+2. Install `OpenStudio-1.1.0.apk` (`adb install -r …`).
 3. Phone and PC on the same Wi‑Fi. Open the app — it finds the PC and connects automatically.
 4. Models shown on the phone are exactly the models installed on the PC (PC → **Runtimes & Models**).
 

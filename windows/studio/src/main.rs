@@ -24,7 +24,7 @@ include!("prompt_algo.rs");
 // ------------------------------------------------------------------ constants
 const COMFY_URL: &str = "http://127.0.0.1:8188";
 /// Version shown in the UI, sent to the phone and compared with the latest GitHub release.
-const APP_VERSION: &str = "1.0.1";
+const APP_VERSION: &str = "1.1.0";
 const APP_AUTHOR: &str = "mdc385 (Xoventic)";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 
@@ -3636,7 +3636,7 @@ fn draw_settings(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<Act
                     ui.add_space(8.0);
                     setting_section(ui, tr("ABOUT", "حول"));
                     ui.add_space(2.0);
-                    let about = tr("OpenStudio v1.0.1 - 100% Rust (egui / eframe) - Created by mdc385 (Xoventic). Models: Z-Image-Turbo 6B, Illustrious XL v17 and Sana-Sprint 0.6B (download them in Runtimes & Models). Local LAN server on port 8765 for the Android app. Free to use with credit - see LICENSE.", "OpenStudio v1.0.1 - Rust بالكامل (egui / eframe) - إنشاء mdc385 (Xoventic). النماذج: Z-Image-Turbo 6B و Illustrious XL v17 و Sana-Sprint 0.6B (تُنزَّل من قسم Runtimes & Models). خادم محلي على المنفذ 8765 لتطبيق الأندرويد. الاستخدام مجاني مع ذكر المصنّف - راجع LICENSE.");
+                    let about = tr("OpenStudio v1.1.0 - 100% Rust (egui / eframe) - Created by mdc385 (Xoventic). Models: Z-Image-Turbo 6B, Illustrious XL v17 and Sana-Sprint 0.6B (download them in Runtimes & Models). Local LAN server on port 8765 for the Android app. Free to use with credit - see LICENSE.", "OpenStudio v1.1.0 - Rust بالكامل (egui / eframe) - إنشاء mdc385 (Xoventic). النماذج: Z-Image-Turbo 6B و Illustrious XL v17 و Sana-Sprint 0.6B (تُنزَّل من قسم Runtimes & Models). خادم محلي على المنفذ 8765 لتطبيق الأندرويد. الاستخدام مجاني مع ذكر المصنّف - راجع LICENSE.");
                     let lines = word_wrap_lines(ui, &about, desc_font.clone(), wrap_w - 8.0);
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(wrap_w, lines.len() as f32 * 17.0 + 4.0), egui::Sense::hover());
                     let p = ui.painter();

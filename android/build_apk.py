@@ -1,5 +1,6 @@
 ﻿# -*- coding: utf-8 -*-
-"""Build + package the OpenStudio beta APK (Rust native lib + one tiny Java JNI bridge class)."""
+"""Build + package the OpenStudio APK (Rust native lib + small Java layer: IME bridge, voice bridge,
+home-screen widgets)."""
 import os, subprocess, sys, zipfile, shutil
 
 SDK = r"D:\Android\sdk"
@@ -10,8 +11,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PROJ = os.path.join(HERE, "OpenStudioMobile")
 AND = os.path.join(PROJ, "android")
 OUT = os.path.abspath(os.path.join(HERE, "..", "dist", "android"))
-VERSION = "1.0.1"
-VERSION_CODE = "8"
+VERSION = "1.1.0"
+VERSION_CODE = "9"
+MIN_API = "24"          # Android 7.0+ (matches the NDK target API used for the Rust lib)
 NAME = f"OpenStudio-{VERSION}.apk"
 KS = os.path.join(HERE, "debug.keystore")
 
@@ -20,7 +22,7 @@ def run(cmd, **kw):
     if r.returncode != 0:
         print("CMD FAILED:", " ".join(cmd))
         print(r.stdout[-2000:])
-        print(r.stderr[-3000:])
+        print(r.stderr[-4000:])
         sys.exit(1)
     return r
 
@@ -31,44 +33,50 @@ if not os.path.exists(KS):
          "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000", "-storepass", "android", "-keypass", "android",
          "-dname", "CN=OpenStudio, O=OpenStudio, C=US"])
 
-# 1b. compile the Java JNI bridge (Bridge.java) -> classes.dex
-java_src = os.path.join(AND, "java")
+# 2. resources: compile + link (also generates R.java used by the widgets / bridge classes)
+gen_dir = os.path.join(AND, "gen")
 classes_dir = os.path.join(AND, "classes")
 dex_dir = os.path.join(AND, "dex")
+shutil.rmtree(gen_dir, ignore_errors=True)
 shutil.rmtree(classes_dir, ignore_errors=True)
 shutil.rmtree(dex_dir, ignore_errors=True)
+os.makedirs(gen_dir, exist_ok=True)
 os.makedirs(classes_dir, exist_ok=True)
 os.makedirs(dex_dir, exist_ok=True)
+
+compiled = os.path.join(AND, "res.zip")
+run([os.path.join(BT, "aapt2.exe"), "compile", "--dir", os.path.join(AND, "res"), "-o", compiled])
+base_apk = os.path.join(AND, "base.apk")
+run([os.path.join(BT, "aapt2.exe"), "link", "-o", base_apk, "-I", ANDROID_JAR,
+     "--manifest", os.path.join(AND, "AndroidManifest.xml"),
+     "--min-sdk-version", MIN_API, "--target-sdk-version", "34",
+     "--version-code", VERSION_CODE, "--version-name", VERSION,
+     "--java", gen_dir,
+     "-R", compiled, "--auto-add-overlay"])
+
+# 3. compile the Java layer (JNI bridge + widgets + generated R) -> classes.dex
+java_src = os.path.join(AND, "java")
 java_files = []
-for root, _dirs, files in os.walk(java_src):
-    for f in files:
-        if f.endswith(".java"):
-            java_files.append(os.path.join(root, f))
-run([os.path.join(JDK_BIN, "javac.exe"), "-source", "8", "-target", "8", "-encoding", "UTF-8",
+for root_dir in (java_src, gen_dir):
+    for root, _dirs, files in os.walk(root_dir):
+        for f in files:
+            if f.endswith(".java"):
+                java_files.append(os.path.join(root, f))
+run([os.path.join(JDK_BIN, "javac.exe"), "-source", "8", "-target", "8", "-encoding", "UTF-8", "-nowarn",
      "-classpath", ANDROID_JAR, "-d", classes_dir] + java_files)
 class_files = []
 for root, _dirs, files in os.walk(classes_dir):
     for f in files:
         if f.endswith(".class"):
             class_files.append(os.path.join(root, f))
-run([os.path.join(BT, "d8.bat"), "--release", "--lib", ANDROID_JAR, "--min-api", "26",
+run([os.path.join(BT, "d8.bat"), "--release", "--lib", ANDROID_JAR, "--min-api", MIN_API,
      "--output", dex_dir] + class_files)
 classes_dex = os.path.join(dex_dir, "classes.dex")
 if not os.path.exists(classes_dex):
     print("d8 did not produce classes.dex")
     sys.exit(1)
 
-# 2. aapt2 compile + link
-compiled = os.path.join(AND, "res.zip")
-run([os.path.join(BT, "aapt2.exe"), "compile", "--dir", os.path.join(AND, "res"), "-o", compiled])
-base_apk = os.path.join(AND, "base.apk")
-run([os.path.join(BT, "aapt2.exe"), "link", "-o", base_apk, "-I", ANDROID_JAR,
-     "--manifest", os.path.join(AND, "AndroidManifest.xml"),
-     "--min-sdk-version", "26", "--target-sdk-version", "34",
-     "--version-code", VERSION_CODE, "--version-name", VERSION,
-     "-R", compiled, "--auto-add-overlay"])
-
-# 3. add classes.dex + native libs
+# 4. add classes.dex + native libs
 libs = [
     ("arm64-v8a", os.path.join(PROJ, "target", "aarch64-linux-android", "release", "libopenstudio_mobile.so")),
     ("x86_64", os.path.join(PROJ, "target", "x86_64-linux-android", "release", "libopenstudio_mobile.so")),
@@ -86,7 +94,7 @@ with zipfile.ZipFile(base_apk, "r") as zin, zipfile.ZipFile(unsigned, "w", zipfi
     for abi, path in libs:
         zout.write(path, f"lib/{abi}/libopenstudio_mobile.so")
 
-# 4. zipalign + sign
+# 5. zipalign + sign
 aligned = os.path.join(AND, "aligned.apk")
 run([os.path.join(BT, "zipalign.exe"), "-f", "4", unsigned, aligned])
 final = os.path.join(OUT, NAME)

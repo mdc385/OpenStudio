@@ -1,5 +1,6 @@
 package com.openstudio.mobile;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.Application;
 import android.app.Notification;
@@ -9,6 +10,8 @@ import android.app.PendingIntent;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -18,6 +21,9 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
 import android.text.InputType;
 import android.view.View;
 import android.view.ViewGroup;
@@ -28,6 +34,7 @@ import android.view.WindowInsetsController;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
+import java.util.ArrayList;
 
 /** Tiny JNI bridge used by the Rust code:
  *  - hidden EditText that receives input from the device's default keyboard (IME)
@@ -50,6 +57,9 @@ public final class Bridge {
     private static void wake() {
         try { nativeWake(); } catch (Throwable t) {}
     }
+
+    /** Implemented in Rust: voice dictation events (see nativeVoice / startVoice below). */
+    public static native void nativeVoice(int kind, String text);
 
     public static void init(final Activity a) {
         act = a;
@@ -416,6 +426,176 @@ public final class Bridge {
                 } catch (Throwable t) {}
             }
         });
+    }
+
+    // ------------------------------------------------------------------ home-screen widget actions
+    private static volatile String pendingAction = null;
+
+    /** Called by WidgetActionActivity: the Rust UI picks this up on its next frame. */
+    public static void setPendingAction(String action) {
+        if (action == null) action = "";
+        pendingAction = action;
+        wake();
+    }
+
+    /** Rust polls this once per frame (cheap static read). */
+    public static String takePendingAction() {
+        String a = pendingAction;
+        pendingAction = null;
+        return a == null ? "" : a;
+    }
+
+    // ------------------------------------------------------------------ voice -> text (SpeechRecognizer)
+    // nativeVoice kinds: 0 = listening, 1 = partial text, 2 = final text, 3 = processing, 4 = error/stopped
+    private static SpeechRecognizer sr = null;
+    private static boolean voiceActive = false;
+
+    private static void voiceEvent(int kind, String text) {
+        try { nativeVoice(kind, text == null ? "" : text); } catch (Throwable t) {}
+    }
+
+    private static void cleanupVoice() {
+        voiceActive = false;
+        try { if (sr != null) { sr.cancel(); sr.destroy(); } } catch (Throwable t) {}
+        sr = null;
+    }
+
+    /** Start dictating: partial + final results are pushed to Rust through nativeVoice(). */
+    public static void startVoice(final String lang) {
+        H.post(new Runnable() {
+            public void run() {
+                try {
+                    if (act == null) { voiceEvent(4, "unavailable"); return; }
+                    cleanupVoice();
+                    if (Build.VERSION.SDK_INT >= 23 && act.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                        try { act.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 9002); } catch (Throwable t) {}
+                        voiceEvent(4, "permission");
+                        return;
+                    }
+                    if (!SpeechRecognizer.isRecognitionAvailable(act)) { voiceEvent(4, "unavailable"); return; }
+                    sr = SpeechRecognizer.createSpeechRecognizer(act);
+                    if (sr == null) { voiceEvent(4, "unavailable"); return; }
+                    sr.setRecognitionListener(new VoiceListener());
+                    String l = (lang == null || lang.isEmpty()) ? "en-US" : lang;
+                    Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                    i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                    i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, l);
+                    i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, l);
+                    i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+                    i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+                    i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, act.getPackageName());
+                    voiceActive = true;
+                    voiceEvent(0, "");
+                    sr.startListening(i);
+                } catch (Throwable t) {
+                    cleanupVoice();
+                    voiceEvent(4, "unavailable");
+                }
+            }
+        });
+    }
+
+    /** Stop / cancel dictation (the mic button toggles it). */
+    public static void stopVoice() {
+        H.post(new Runnable() {
+            public void run() {
+                try {
+                    boolean was = voiceActive;
+                    cleanupVoice();
+                    if (was) voiceEvent(4, "stopped");
+                } catch (Throwable t) {}
+            }
+        });
+    }
+
+    private static final class VoiceListener implements RecognitionListener {
+        public void onReadyForSpeech(Bundle params) { voiceEvent(0, ""); }
+        public void onBeginningOfSpeech() {}
+        public void onRmsChanged(float rmsdB) {}
+        public void onBufferReceived(byte[] buffer) {}
+        public void onEndOfSpeech() { if (voiceActive) voiceEvent(3, ""); }
+        public void onError(int error) {
+            if (!voiceActive) return;
+            cleanupVoice();
+            String code;
+            switch (error) {
+                case SpeechRecognizer.ERROR_NO_MATCH:
+                case SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
+                    code = "nomatch";
+                    break;
+                case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
+                    code = "permission";
+                    break;
+                case SpeechRecognizer.ERROR_NETWORK:
+                case SpeechRecognizer.ERROR_NETWORK_TIMEOUT:
+                case SpeechRecognizer.ERROR_SERVER:
+                case 11: // ERROR_SERVER_DISCONNECTED
+                    code = "network";
+                    break;
+                case SpeechRecognizer.ERROR_RECOGNIZER_BUSY:
+                    code = "busy";
+                    break;
+                case 12: // ERROR_LANGUAGE_NOT_SUPPORTED
+                case 13: // ERROR_LANGUAGE_UNAVAILABLE
+                    code = "language";
+                    break;
+                case SpeechRecognizer.ERROR_AUDIO:
+                    code = "audio";
+                    break;
+                case SpeechRecognizer.ERROR_CLIENT:
+                    code = "stopped";
+                    break;
+                default:
+                    code = "error";
+                    break;
+            }
+            voiceEvent(4, code);
+        }
+        public void onResults(Bundle results) {
+            if (!voiceActive) return;
+            String text = firstResult(results);
+            cleanupVoice();
+            if (text != null && !text.isEmpty()) voiceEvent(2, text);
+            else voiceEvent(4, "nomatch");
+        }
+        public void onPartialResults(Bundle partialResults) {
+            if (!voiceActive) return;
+            String text = firstResult(partialResults);
+            if (text != null && !text.isEmpty()) voiceEvent(1, text);
+        }
+        public void onEvent(int eventType, Bundle params) {}
+        private String firstResult(Bundle b) {
+            try {
+                if (b == null) return "";
+                ArrayList<String> list = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                if (list == null || list.isEmpty()) return "";
+                return list.get(0);
+            } catch (Throwable t) {
+                return "";
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ home-screen widgets
+    /** Rust calls this whenever the connection / model shown on the Quick widget changes. */
+    public static void updateWidgetStatus(final String status, final boolean online, final String model) {
+        try {
+            if (act == null) return;
+            SharedPreferences sp = act.getSharedPreferences(Widgets.PREFS, Context.MODE_PRIVATE);
+            String s = status == null ? "" : status;
+            String m = model == null ? "" : model;
+            if (sp.getString("status", "").equals(s) && sp.getBoolean("online", false) == online && sp.getString("model", "").equals(m)) return;
+            sp.edit().putString("status", s).putBoolean("online", online).putString("model", m).apply();
+            Widgets.updateAll(act.getApplicationContext());
+        } catch (Throwable t) {}
+    }
+
+    /** Refresh the widgets (called when a new image is saved to the library). */
+    public static void refreshWidgets() {
+        try {
+            if (act == null) return;
+            Widgets.updateAll(act.getApplicationContext());
+        } catch (Throwable t) {}
     }
 
     public static void notifyDone(final String title, final String body) {

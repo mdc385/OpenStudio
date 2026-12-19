@@ -40,6 +40,12 @@ mod abridge {
     pub fn is_focused() -> bool { true }
     pub fn set_waker(_ctx: eframe::egui::Context) {}
     pub fn open_url(_url: &str) {}
+    pub fn voice_events() -> Vec<(i32, String)> { Vec::new() }
+    pub fn start_voice(_lang: &str) {}
+    pub fn stop_voice() {}
+    pub fn take_action() -> String { String::new() }
+    pub fn update_widget_status(_status: &str, _online: bool, _model: &str) {}
+    pub fn refresh_widgets() {}
 }
 
 // shared prompt-suggestion engine (same file is included by the desktop app)
@@ -49,7 +55,7 @@ include!("prompt_algo.rs");
 const PASSCODE: &str = "385i22722939";
 const DEFAULT_PORT: u16 = 8765;
 const DISCOVERY_PORT: u16 = 45678;
-const APP_VERSION: &str = "1.0.1";
+const APP_VERSION: &str = "1.1.0";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 const DEVELOPER: &str = "Xoventic";
 
@@ -85,6 +91,7 @@ const IC_IMAGES: &str = "\u{e5c4}";
 const IC_IMAGE: &str = "\u{e0f6}";
 const IC_DOWNLOAD: &str = "\u{e0b2}";
 const IC_SHARE: &str = "\u{e156}";
+const IC_MIC: &str = "\u{e118}";
 
 static ANIMS: AtomicBool = AtomicBool::new(true);
 /// true while the sidebar or the settings sheet is on screen (the only places that show the ping)
@@ -1311,6 +1318,10 @@ pub struct MobileApp {
     upd_checked: bool,
     upd_latest: Option<UpdInfo>,
     upd_err: Option<String>,
+    voice: u8, // 0 idle, 1 listening / starting, 2 finishing
+    voice_partial: String,
+    voice_t0: Instant,
+    widget_sig: (bool, bool, bool, usize, usize, bool),
 
     settings: AppSettings,
     ip_input: String,
@@ -1388,6 +1399,8 @@ impl MobileApp {
             let _ = scan_tx.send(Ev::Library(items));
             scan_ctx.request_repaint();
         });
+        // make sure home-screen widgets exist and reflect the current library
+        abridge::refresh_widgets();
         // history sync + smart suggestions read the prompt history and every library sidecar: keep
         // them off the UI thread so the first frame paints immediately
         {
@@ -1448,6 +1461,10 @@ impl MobileApp {
             upd_checked: false,
             upd_latest: None,
             upd_err: None,
+            voice: 0,
+            voice_partial: String::new(),
+            voice_t0: Instant::now(),
+            widget_sig: (false, false, false, usize::MAX, usize::MAX, false),
             settings,
             ip_input,
             ip_focus: false,
@@ -1497,6 +1514,189 @@ impl MobileApp {
                 }
             }
         }
+    }
+
+    // ------------------------------------------------------------------ voice -> text (dictation)
+    /// Toggle voice dictation: the first tap starts the device speech recognizer, the next stops it.
+    fn start_voice(&mut self) {
+        if self.voice != 0 {
+            self.stop_voice_state();
+            self.toast(msg("Voice input stopped", "تم إيقاف الإدخال الصوتي"));
+            return;
+        }
+        if self.locked {
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.toast(msg("Voice dictation uses the device microphone on Android", "الإملاء الصوتي يستخدم ميكروفون الجهاز على أندرويد"));
+        }
+        #[cfg(target_os = "android")]
+        {
+            if self.pending.is_some() {
+                self.toast(msg("Wait for the current image to finish", "انتظر انتهاء الصورة الحالية"));
+                return;
+            }
+            self.voice_partial.clear();
+            self.voice = 1;
+            self.voice_t0 = Instant::now();
+            let lang = if is_ar() { "ar-SA" } else { "en-US" };
+            abridge::start_voice(lang);
+        }
+    }
+
+    fn stop_voice_state(&mut self) {
+        if self.voice != 0 || !self.voice_partial.is_empty() {
+            self.voice = 0;
+            self.voice_partial.clear();
+            #[cfg(target_os = "android")]
+            abridge::stop_voice();
+        }
+    }
+
+    /// Append dictated text to the composer (the hidden EditText is synced by sync_ime).
+    fn push_voice_text(&mut self, text: &str) {
+        let t = text.trim();
+        if t.is_empty() {
+            return;
+        }
+        let cur = self.input.trim_end().to_string();
+        let merged = if cur.is_empty() { t.to_string() } else { format!("{cur} {t}") };
+        self.input = merged.chars().take(3000).collect();
+        self.voice_partial.clear();
+        // nudge a frame or two so the composer height / IME mirror catch up immediately
+        self.kb_anim_until = Some(Instant::now() + Duration::from_millis(40));
+    }
+
+    /// Drain events pushed by Bridge.java's SpeechRecognizer listener (via the native callback).
+    fn handle_voice_events(&mut self) {
+        loop {
+            let evs = abridge::voice_events();
+            if evs.is_empty() {
+                break;
+            }
+            for (kind, text) in evs {
+                match kind {
+                    0 => {
+                        if self.voice == 0 {
+                            self.voice = 1;
+                        }
+                        self.voice_t0 = Instant::now();
+                        if !text.is_empty() {
+                            self.voice_partial = text;
+                        }
+                    }
+                    1 => {
+                        self.voice = 1;
+                        self.voice_t0 = Instant::now();
+                        self.voice_partial = text;
+                    }
+                    2 => {
+                        self.voice = 0;
+                        self.voice_partial.clear();
+                        self.push_voice_text(&text);
+                    }
+                    3 => {
+                        if self.voice != 0 {
+                            self.voice = 2;
+                        }
+                    }
+                    4 => {
+                        self.voice = 0;
+                        self.voice_partial.clear();
+                        let tip = match text.as_str() {
+                            "stopped" => None,
+                            "permission" => Some(msg("Allow microphone access, then tap the mic again to dictate", "اسمح بالوصول إلى الميكروفون ثم اضغط على الميكروفون مرة أخرى للإملاء")),
+                            "unavailable" => Some(msg("Speech recognition isn't available on this device — use your keyboard's mic button instead", "التعرّف على الكلام غير متوفر على هذا الجهاز — استخدم زر الميكروفون في لوحة المفاتيح بدلًا منه")),
+                            "nomatch" => Some(msg("Didn't catch that — tap the mic and try again", "لم ألتقط الكلام — اضغط على الميكروفون وحاول مرة أخرى")),
+                            "network" => Some(msg("Speech recognition needs an internet connection", "التعرّف على الكلام يحتاج اتصالًا بالإنترنت")),
+                            "busy" => Some(msg("Speech recognition is busy — try again in a moment", "التعرّف على الكلام مشغول — حاول بعد قليل")),
+                            "language" => Some(msg("This language isn't supported by speech recognition on this device", "هذه اللغة غير مدعومة في التعرّف على الكلام على هذا الجهاز")),
+                            "audio" => Some(msg("Microphone error — try again", "خطأ في الميكروفون — حاول مرة أخرى")),
+                            _ => Some(msg("Voice input stopped", "تم إيقاف الإدخال الصوتي")),
+                        };
+                        if let Some(t) = tip {
+                            self.toast(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ home-screen widget actions
+    /// Apply an action delivered by the home-screen widgets (new chat / voice / library).
+    fn handle_widget_action(&mut self, ctx: &egui::Context) {
+        let act = abridge::take_action();
+        if act.is_empty() {
+            return;
+        }
+        let _ = ctx;
+        match act.as_str() {
+            "new" => {
+                self.new_chat();
+                self.sheet = SheetKind::None;
+                self.sidebar_open = false;
+                #[cfg(target_os = "android")]
+                self.open_ime(false);
+            }
+            "voice" => {
+                self.library_open = false;
+                self.lib_viewer = None;
+                self.sidebar_open = false;
+                self.sheet = SheetKind::None;
+                self.close_ime();
+                if self.voice == 0 {
+                    self.start_voice();
+                }
+            }
+            "library" => {
+                self.library_open = true;
+                self.lib_viewer = None;
+                self.lib_delete_confirm = None;
+                self.lib_copied = None;
+                self.sidebar_open = false;
+                self.sheet = SheetKind::None;
+                self.close_ime();
+                self.refresh_library_async();
+            }
+            _ => {
+                self.sidebar_open = false;
+                self.sheet = SheetKind::None;
+            }
+        }
+    }
+
+    /// Keep the home-screen Quick widget in sync with the connection + current model.
+    fn push_widget_status(&mut self) {
+        let sig = (
+            self.conn.online,
+            self.conn.comfy_up,
+            self.conn.busy,
+            self.model,
+            if self.models_known { self.avail.len() + 1 } else { 0 },
+            is_ar(),
+        );
+        if sig == self.widget_sig {
+            return;
+        }
+        self.widget_sig = sig;
+        let model = if self.models_known && self.avail.is_empty() {
+            tr("No models on PC", "لا نماذج على الحاسوب").to_string()
+        } else {
+            MODELS[self.model].1.to_string()
+        };
+        let status = if !self.conn.online {
+            tr("Searching for PC", "جارٍ البحث عن الحاسوب").to_string()
+        } else if !self.conn.comfy_up {
+            tr("PC online · loading", "الحاسوب متصل · يُحمّل").to_string()
+        } else if self.conn.busy {
+            tr("PC online · busy", "الحاسوب متصل · مشغول").to_string()
+        } else {
+            tr("PC connected", "الحاسوب متصل").to_string()
+        };
+        abridge::update_widget_status(&status, self.conn.online, &model);
     }
 
     /// Recompute the smart prompt suggestions on a worker thread (reads the prompt history and the
@@ -1731,6 +1931,7 @@ impl MobileApp {
 
     fn lock(&mut self) {
         self.locked = true;
+        self.stop_voice_state();
         self.library_open = false;
         self.lib_viewer = None;
         self.lib_delete_confirm = None;
@@ -1877,6 +2078,8 @@ impl MobileApp {
                     if self.library_open && !self.lib_items.iter().any(|it| it.path == path) {
                         self.lib_items.insert(0, item);
                     }
+                    // the Recent home-screen widget shows the newest library image
+                    abridge::refresh_widgets();
                 }
                 Ev::Library(items) => {
                     // keep textures of pictures that still exist; drop everything else
@@ -1951,6 +2154,9 @@ impl MobileApp {
             if let Some(&first) = self.avail.first() {
                 self.model = first;
             }
+        }
+        if self.voice != 0 {
+            self.stop_voice_state();
         }
         self.input.clear();
         push_prompt_history_m(&prompt);
@@ -3141,6 +3347,40 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
         }
     }
 
+    // ---- voice dictation indicator (floats just above the composer) ----
+    if app.voice != 0 && !app.locked {
+        let vf = reg(12.5);
+        let (vtxt, vcol) = if app.voice == 2 {
+            (T(tr("Recognizing…", "جارٍ التعرّف على الكلام…")), c.accent)
+        } else if app.voice_partial.is_empty() {
+            (T(tr("Listening… speak now", "جارٍ الاستماع… تحدّث الآن")), c.accent)
+        } else {
+            (T(&app.voice_partial), c.text)
+        };
+        let tw = ui.fonts_mut(|f| f.layout_no_wrap(vtxt.clone(), vf.clone(), vcol).size().x);
+        let pw = (tw + 58.0).min((col_w - 20.0).max(140.0));
+        let pill_rect = Rect::from_center_size(
+            Pos2::new(screen.center().x, (comp_top - 21.0).max(chat_top + 16.0)),
+            Vec2::new(pw, 30.0),
+        );
+        p.rect_filled(pill_rect, CornerRadius::same(15), c.surf2);
+        p.rect_stroke(pill_rect, CornerRadius::same(15), Stroke::new(1.0, c.accent_soft), egui::StrokeKind::Inside);
+        let breathe = if app.voice == 1 { 0.6 + 0.4 * ((t * 5.5).sin() as f32).abs() } else { 1.0 };
+        let dot_c = Pos2::new(if rtl { pill_rect.right() - 17.0 } else { pill_rect.left() + 17.0 }, pill_rect.center().y);
+        p.circle_filled(dot_c, 4.2, c.accent.gamma_multiply(breathe));
+        let clip = Rect::from_min_max(
+            Pos2::new(pill_rect.left() + 28.0, pill_rect.top()),
+            Pos2::new(pill_rect.right() - 28.0, pill_rect.bottom()),
+        );
+        p.with_clip_rect(clip).text(
+            Pos2::new(if rtl { pill_rect.right() - 28.0 } else { pill_rect.left() + 28.0 }, pill_rect.center().y),
+            if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
+            vtxt,
+            vf,
+            vcol,
+        );
+    }
+
     // ---- composer ----
     let box_rect = Rect::from_min_max(Pos2::new(screen.left() + 10.0, comp_top), Pos2::new(screen.right() - 10.0, comp_bottom));
     let field_active = app.kb_open && !app.kb_target_ip;
@@ -3252,9 +3492,10 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
         }
     }
 
-    // send / stop button (opposite side)
+    // send / stop / microphone button (opposite side)
     let has_text = !app.input.trim().is_empty();
     let busy = app.pending.is_some();
+    let listening = app.voice != 0;
     let send_c = Pos2::new(if rtl { box_rect.left() + 30.0 } else { box_rect.right() - 30.0 }, row_cy);
     let send_rect = Rect::from_center_size(send_c, Vec2::splat(40.0));
     let send_resp = tap(ui, send_rect, "sendbtn");
@@ -3264,6 +3505,19 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
         p.rect_filled(Rect::from_center_size(send_c, Vec2::splat(11.0)), CornerRadius::same(2), c.send_icon);
         if send_resp.clicked() {
             app.stop(ui.ctx());
+        }
+    } else if listening {
+        // dictating: pulsing accent mic — tap to stop
+        let pulse = 0.72 + 0.28 * ((t * 5.5).sin() as f32).abs();
+        p.circle_filled(send_c, 19.0 + 3.5 * pulse, c.accent.gamma_multiply(0.22));
+        p.circle_filled(send_c, 19.0, c.accent);
+        if app.voice == 2 {
+            paint_icon(&p, send_c, IC_LOADER, 18.0, c.on_accent);
+        } else {
+            paint_icon(&p, send_c, IC_MIC, 18.0, c.on_accent);
+        }
+        if send_resp.clicked() {
+            app.start_voice(); // toggles → stops
         }
     } else if can_send {
         let hv = send_resp.hovered() || send_resp.is_pointer_button_down_on();
@@ -3278,11 +3532,12 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
             app.submit(ui.ctx());
         }
     } else {
-        let hv = send_resp.hovered();
+        // empty composer: the mic button starts voice → text dictation
+        let hv = send_resp.hovered() || send_resp.is_pointer_button_down_on();
         p.circle_filled(send_c, 19.0, if hv { c.surf3 } else { c.surf2 });
-        paint_icon(&p, send_c, IC_AUDIO_LINES, 17.0, c.muted);
+        paint_icon(&p, send_c, IC_MIC, 18.0, if hv { c.text } else { c.muted });
         if send_resp.clicked() {
-            app.toast(msg("Voice input is not part of the beta yet", "الإدخال الصوتي غير متوفر في النسخة التجريبية بعد"));
+            app.start_voice();
         }
     }
 }
@@ -4910,6 +5165,8 @@ impl eframe::App for MobileApp {
         let ctx = &ctx;
         self.poll_events(ctx);
         self.poll_library(ctx);
+        self.handle_widget_action(ctx);
+        self.handle_voice_events();
         self.sync_ime(ctx);
         let now = Instant::now();
         if let Some(t) = self.clear_at {
@@ -4958,6 +5215,17 @@ impl eframe::App for MobileApp {
         if self.shake_until.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
+        if self.voice == 1 && self.voice_t0.elapsed().as_secs_f32() > 22.0 {
+            // safety net: a hung recognition service must never leave the mic button stuck on "listening"
+            #[cfg(target_os = "android")]
+            abridge::stop_voice();
+            self.voice = 0;
+            self.voice_partial.clear();
+            self.toast(msg("Voice input timed out", "انتهت مهلة الإدخال الصوتي"));
+        }
+        if self.voice != 0 {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
         if pending {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if !self.toasts.is_empty() {
@@ -4985,6 +5253,7 @@ impl eframe::App for MobileApp {
             // slow status-dot breathing (12 fps is plenty for a ~2.6 s sine)
             ctx.request_repaint_after(Duration::from_millis(80));
         }
+        self.push_widget_status();
     }
 }
 

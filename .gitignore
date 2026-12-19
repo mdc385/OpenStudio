@@ -1,4 +1,4 @@
-# build output / local binaries
+﻿# build output / local binaries
 /dist/
 /App/
 
@@ -15,6 +15,7 @@ android/OpenStudioMobile/android/aligned.apk
 android/OpenStudioMobile/android/base.apk
 android/OpenStudioMobile/android/unsigned.apk
 android/OpenStudioMobile/android/res.zip
+android/OpenStudioMobile/android/gen/
 android/debug.keystore
 
 # OS / editor junk

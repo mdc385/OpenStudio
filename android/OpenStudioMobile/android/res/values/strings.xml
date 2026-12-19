@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OpenStudio</string>
+    <string name="widget_quick_label">OpenStudio Quick</string>
+    <string name="widget_quick_desc">New image, voice dictation and your Library in one tap.</string>
+    <string name="widget_recent_label">OpenStudio Recent</string>
+    <string name="widget_recent_desc">Shows your latest generated image. Tap to open the Library.</string>
+    <string name="widget_create">+ Create</string>
+    <string name="widget_voice">Voice</string>
+    <string name="widget_library">Library</string>
+    <string name="widget_status_idle">Tap to start</string>
+    <string name="widget_recent_title">Latest image</string>
+    <string name="widget_recent_empty">No images yet</string>
+</resources>

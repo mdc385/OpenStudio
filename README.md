@@ -6,7 +6,7 @@ Created & maintained by **mdc385 (Xoventic)** · [Free to use with credit](LICEN
 
 [![License: free use with credit](https://img.shields.io/badge/license-free%20use%20with%20credit-ffa94d)](#license)
 [![Windows](https://img.shields.io/badge/Windows%2010%2F11-x64-3b82f6)](#-download)
-[![Android](https://img.shields.io/badge/Android%208%2B-3ddc84)](#-download)
+[![Android](https://img.shields.io/badge/Android%207.0%2B-3ddc84)](#-download)
 [![Rust](https://img.shields.io/badge/Rust-100%25-b7410e)](#repository-layout)
 
 ---
@@ -19,7 +19,9 @@ Created & maintained by **mdc385 (Xoventic)** · [Free to use with credit](LICEN
 | 🎨 **3 great models** | **Z-Image-Turbo 6B** (fast · 8 steps), **Illustrious XL v17** (anime · 28 steps), **Sana-Sprint 0.6B** (ultra fast · 2 steps · 1024 px, via a local diffusers worker). |
 | 📦 **Runtimes & Models screen** | The installer ships only the app. Open the download button in the title bar → **one click** installs the runtime (ComfyUI + Python + PyTorch + diffusers + GGUF loader) and downloads any or all of the three models. Remove a model at any time to free space. Everything lives inside the app folder. |
 | 🖼️ **Local Library** | Every generated image is saved automatically in `Pictures\Library` with a sidecar JSON (prompt, model, size, seed, time). Justified gallery, viewer, prompt reuse, share, reveal in Explorer. |
-| 📱 **Android app** | Connects to your PC automatically on the same Wi‑Fi (UDP discovery + saved endpoint), shows **only the models your PC actually has installed** — download a model on the PC and it appears on the phone instantly. Native device keyboard, background generation with notification, full-screen viewer, share/download to `Pictures/Library`. |
+| 📱 **Android app** | Connects to your PC automatically on the same Wi‑Fi (UDP discovery + saved endpoint), shows **only the models your PC actually has installed** — download a model on the PC and it appears on the phone instantly. Native device keyboard, background generation with notification, full-screen viewer, share/download to `Pictures/Library`. Runs on **Android 7.0 (API 24) and newer**, with a GLES fallback for devices without Vulkan. |
+| 🧩 **Home-screen widgets** | **OpenStudio Quick** (4×2): live status (`● PC connected` + current model) with **+ Create**, **Voice** and **Library** buttons — Create opens a fresh chat with the keyboard, Voice starts dictation immediately, Library opens your gallery. **OpenStudio Recent** (3×2): shows your newest generated image, updates automatically when a new image lands, tap to open the Library. |
+| 🎤 **Voice → text** | Tap the microphone button in the composer (or the widget's *Voice* button) and speak — partial words appear live in a listening pill, the final text is inserted into the prompt, in English or Arabic. Uses the device's own speech recognizer, asks for microphone permission the first time, and degrades with clear messages when no recognizer is available (you can still use your keyboard's mic key). |
 | 🔒 **NSFW lock** | Mark any image NSFW; locked images are hidden until you enter the secret code **385** (session unlock, also re-lock). Same on desktop, phone and in the gallery. |
 | 📊 **Model & System monitor** | Live CPU, GPU (load + temperature), RAM, VRAM, disk bars, current model + ComfyUI status, rolling model log (click the VRAM meter in the title bar). |
 | 🔌 **Power card** | Stop the servers & free GPU VRAM, or shut down the PC, straight from the title bar. |
@@ -33,15 +35,15 @@ Grab the latest builds from **[GitHub Releases](https://github.com/mdc385/OpenSt
 
 | Platform | File | Notes |
 |---|---|---|
-| Windows 10/11 x64 | `OpenStudio-Setup-1.0.1.exe` | Installer (≈25 MB). No admin rights needed — installs to `%LOCALAPPDATA%\Programs\OpenStudio`. |
-| Android 8+ | `OpenStudio-1.0.1.apk` | Signed APK (arm64-v8a phones + x86_64 emulator). |
+| Windows 10/11 x64 | `OpenStudio-Setup-1.1.0.exe` | Installer (≈25 MB). No admin rights needed — installs to `%LOCALAPPDATA%\Programs\OpenStudio`. |
+| Android 7.0+ | `OpenStudio-1.1.0.apk` | Signed APK (arm64-v8a phones + x86_64 emulator). |
 
 > **Models and runtimes are not bundled.** After installing the Windows app, press the **download icon** next to the VRAM meter in the title bar → **Runtimes & Models** → *Install* the runtime (~2 GB download) and *Download* the models you want (Z-Image-Turbo 9.8 GB, Illustrious XL 6.9 GB, Sana-Sprint 7.8 GB). Downloads are resumable and can be removed individually at any time. A CUDA/NVIDIA GPU with ~8 GB VRAM is recommended.
 
 ## 🚀 Quick start
 
-1. **PC** — run `OpenStudio-Setup-1.0.1.exe`, accept the terms, pick Desktop shortcut / Launch, then in the app's **Runtimes & Models** screen install the runtime and download a model. The app automatically starts ComfyUI (and the SANA worker when needed) and opens the LAN server on `:8765`.
-2. **Phone** — install `OpenStudio-1.0.1.apk`. Open it: it finds the PC on the same Wi‑Fi automatically (or set the IP in *Settings → PC Connection*). The model chip in the composer lists only the models installed on your PC.
+1. **PC** — run `OpenStudio-Setup-1.1.0.exe`, accept the terms, pick Desktop shortcut / Launch, then in the app's **Runtimes & Models** screen install the runtime and download a model. The app automatically starts ComfyUI (and the SANA worker when needed) and opens the LAN server on `:8765`.
+2. **Phone** — install `OpenStudio-1.1.0.apk`. Open it: it finds the PC on the same Wi‑Fi automatically (or set the IP in *Settings → PC Connection*). The model chip in the composer lists only the models installed on your PC.
 3. Type a prompt and hit send — the image is generated on the PC, shown on the phone, and saved to the phone's own Library and to `Pictures\Library` on the PC.
 4. New versions appear in-app (Windows: **Runtimes & Models → Update**; Android: **Settings → Update**). You can also star/watch this repo on GitHub.
 

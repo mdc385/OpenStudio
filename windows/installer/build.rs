@@ -12,8 +12,8 @@ fn main() {
         res.set("FileDescription", "OpenStudio installer and uninstaller");
         res.set("CompanyName", "mdc385 (Xoventic)");
         res.set("LegalCopyright", "Copyright (c) 2026 mdc385 (Xoventic)");
-        res.set("FileVersion", "1.0.1.0");
-        res.set("ProductVersion", "1.0.1");
+        res.set("FileVersion", "1.1.0.0");
+        res.set("ProductVersion", "1.1.0");
         if let Err(e) = res.compile() {
             println!("cargo:warning=resource not embedded: {e}");
         }

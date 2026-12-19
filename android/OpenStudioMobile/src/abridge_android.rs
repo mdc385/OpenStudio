@@ -1,7 +1,7 @@
 // Android JNI bridge (Rust side) — talks to android/java/com/openstudio/mobile/Bridge.java.
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::{JavaVM, NativeMethod};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 struct Bridge {
     vm: JavaVM,
@@ -28,6 +28,83 @@ pub extern "system" fn Java_com_openstudio_mobile_Bridge_nativeWake(_env: jni::J
 
 fn bridge() -> Option<&'static Bridge> {
     BRIDGE.get()
+}
+
+// ------------------------------------------------------------------ voice -> text events
+static VOICE_Q: OnceLock<Mutex<Vec<(i32, String)>>> = OnceLock::new();
+fn voice_q() -> &'static Mutex<Vec<(i32, String)>> {
+    VOICE_Q.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Called from Bridge.java's SpeechRecognizer listener (main thread): queues a dictation event
+/// (0 listening, 1 partial text, 2 final text, 3 processing, 4 error/stopped) and wakes the UI.
+#[no_mangle]
+#[allow(non_snake_case)]
+pub extern "system" fn Java_com_openstudio_mobile_Bridge_nativeVoice(mut env: jni::JNIEnv, _class: JClass, kind: i32, text: JString) {
+    let s: String = env.get_string(&text).map(|s| s.into()).unwrap_or_default();
+    if let Ok(mut q) = voice_q().lock() {
+        if q.len() < 64 {
+            q.push((kind, s));
+        }
+    }
+    if let Some(ctx) = WAKE_CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
+/// Drain the queued dictation events (no JNI involved).
+pub fn voice_events() -> Vec<(i32, String)> {
+    let mut out = Vec::new();
+    if let Ok(mut q) = voice_q().lock() {
+        std::mem::swap(&mut out, &mut *q);
+    }
+    out
+}
+
+pub fn start_voice(lang: &str) {
+    let Some(b) = bridge() else { return };
+    if let Ok(mut env) = b.vm.attach_current_thread_permanently() {
+        if let Ok(jl) = env.new_string(lang) {
+            let _ = env.call_static_method(&b.cls, "startVoice", "(Ljava/lang/String;)V", &[JValue::Object(&jl)]);
+        }
+    }
+}
+
+pub fn stop_voice() {
+    call_void0("stopVoice");
+}
+
+/// Action requested by a home-screen widget ("new" / "voice" / "library" / "open").
+pub fn take_action() -> String {
+    let Some(b) = bridge() else { return String::new() };
+    let Ok(mut env) = b.vm.attach_current_thread_permanently() else { return String::new() };
+    let res = env.call_static_method(&b.cls, "takePendingAction", "()Ljava/lang/String;", &[]).and_then(|v| v.l());
+    match res {
+        Ok(obj) if !obj.is_null() => {
+            let js = JString::from(obj);
+            env.get_string(&js).map(|s| s.into()).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
+}
+
+/// Update the status line shown by the Quick home-screen widget (only called when it changed).
+pub fn update_widget_status(status: &str, online: bool, model: &str) {
+    let Some(b) = bridge() else { return };
+    if let Ok(mut env) = b.vm.attach_current_thread_permanently() {
+        if let (Ok(js), Ok(jm)) = (env.new_string(status), env.new_string(model)) {
+            let _ = env.call_static_method(
+                &b.cls,
+                "updateWidgetStatus",
+                "(Ljava/lang/String;ZLjava/lang/String;)V",
+                &[JValue::Object(&js), JValue::Bool(if online { 1 } else { 0 }), JValue::Object(&jm)],
+            );
+        }
+    }
+}
+
+pub fn refresh_widgets() {
+    call_void0("refreshWidgets");
 }
 
 /// Called once from android_main (before eframe starts).
@@ -63,11 +140,18 @@ pub fn init(app: &android_activity::AndroidApp) {
         // Register nativeWake with RegisterNatives: the native library is loaded by NativeActivity
         // under the boot class loader, so ART's name-based lookup from this app class would not
         // find the exported symbol.
-        let methods = [NativeMethod {
-            name: jni::strings::JNIString::from("nativeWake"),
-            sig: jni::strings::JNIString::from("()V"),
-            fn_ptr: Java_com_openstudio_mobile_Bridge_nativeWake as *mut std::ffi::c_void,
-        }];
+        let methods = [
+            NativeMethod {
+                name: jni::strings::JNIString::from("nativeWake"),
+                sig: jni::strings::JNIString::from("()V"),
+                fn_ptr: Java_com_openstudio_mobile_Bridge_nativeWake as *mut std::ffi::c_void,
+            },
+            NativeMethod {
+                name: jni::strings::JNIString::from("nativeVoice"),
+                sig: jni::strings::JNIString::from("(ILjava/lang/String;)V"),
+                fn_ptr: Java_com_openstudio_mobile_Bridge_nativeVoice as *mut std::ffi::c_void,
+            },
+        ];
         let _ = env.register_native_methods(&cls, &methods);
         let _ = env.call_static_method(&cls, "init", "(Landroid/app/Activity;)V", &[JValue::Object(&activity)]);
         let _ = BRIDGE.set(Bridge { vm, cls });
