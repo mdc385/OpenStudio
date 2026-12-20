@@ -30,7 +30,7 @@ include!("col_assist.rs");
 // ------------------------------------------------------------------ constants
 const COMFY_URL: &str = "http://127.0.0.1:8188";
 /// Version shown in the UI, sent to the phone and compared with the latest GitHub release.
-const APP_VERSION: &str = "1.9.3";
+const APP_VERSION: &str = "1.9.4";
 const APP_AUTHOR: &str = "themdc (mdc385 · Xoventic)";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 
@@ -1221,10 +1221,11 @@ enum Action {
     AnimOpenFolder,
     // Colisiumos — NSFW character collections
     OpenCol,
-    ColStart,
     ColOpen(String),
     ColDelete(String),
     ColOpenFolder,
+    ColImport,
+    ColStop,
     // LoRA popover (download + inject)
     LoraClose,
     LoraSetEnabled(String, bool),
@@ -5019,10 +5020,13 @@ impl eframe::App for StudioApp {
                     self.lora_open = false;
                     ctx.request_repaint();
                 }
-                Action::ColStart => match col_start(self.col_char, self.col_count, ctx) {
+                Action::ColImport => match col_import(self.col_char, self.col_count, ctx) {
                     Ok(()) => {}
                     Err(e) => self.toast(e),
                 },
+                Action::ColStop => {
+                    GEN_CANCEL.store(true, Ordering::SeqCst);
+                }
                 Action::ColOpen(p) => open_path_default(&p),
                 Action::ColDelete(p) => {
                     let _ = std::fs::remove_file(&p);

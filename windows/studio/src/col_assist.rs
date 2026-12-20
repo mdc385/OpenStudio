@@ -41,7 +41,7 @@ const COL_CHARS: [ColChar; 2] = [
     },
 ];
 const COL_SIZE: (u32, u32) = (832, 1216);
-const COL_COUNTS: [u32; 3] = [4, 6, 8];
+const COL_COUNTS: [u32; 3] = [8, 12, 20];
 
 #[derive(Clone, Default)]
 struct ColJob {
@@ -181,6 +181,128 @@ fn col_run_one(gp: &GenParams, prefix: &str) -> Result<Vec<u8>, String> {
         }
         thread::sleep(Duration::from_millis(250));
     }
+}
+
+
+/// Tag used on the Danbooru public gallery for each character.
+fn col_char_tag(slug: &str) -> &'static str {
+    match slug {
+        "chun_li" => "chun-li",
+        _ => "android_18",
+    }
+}
+
+/// Import an existing NSFW collection from the internet (Danbooru public JSON API, explicit rating).
+/// Only adult fictional characters: tags loli / shota / child / young are always excluded.
+fn col_import(char_idx: usize, count: u32, ctx: &egui::Context) -> Result<(), String> {
+    let ch = COL_CHARS.get(char_idx).ok_or("bad character")?;
+    if col_running() {
+        return Err(ms("An import is already running", "يوجد استيراد شغّال بالفعل"));
+    }
+    let count = count.clamp(1, 40);
+    let slug = ch.slug;
+    let name = ch.name;
+    GEN_CANCEL.store(false, Ordering::SeqCst);
+    update_col_job(|j| {
+        *j = ColJob { running: true, char_idx, total: count, done: 0, stage: ms("searching the gallery…", "جارٍ البحث في المعرض…"), prog: 0.0, err: None, note: String::new() };
+    });
+    ctx.request_repaint();
+    let ctx2 = ctx.clone();
+    thread::spawn(move || {
+        let dir = col_dir(slug);
+        let _ = std::fs::create_dir_all(&dir);
+        let tag = col_char_tag(slug);
+        let url = format!(
+            "https://danbooru.donmai.us/posts.json?tags={}+rating%3Aexplicit&limit=200",
+            urlenc(tag)
+        );
+        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(20)).timeout(Duration::from_secs(40)).build();
+        let mut err: Option<String> = None;
+        let mut made = 0u32;
+        let mut skipped = 0u32;
+        let resp = agent.get(&url).set("User-Agent", "OpenStudio/1.9 (local personal app)").call();
+        let mut posts: Vec<serde_json::Value> = Vec::new();
+        match resp {
+            Ok(r) => match r.into_json::<serde_json::Value>() {
+                Ok(serde_json::Value::Array(arr)) => posts = arr,
+                _ => err = Some("the gallery returned an unexpected answer".into()),
+            },
+            Err(ureq::Error::Status(code, _)) => err = Some(format!("the gallery refused the request (HTTP {code}) — try again later")),
+            Err(e) => err = Some(format!("internet request failed: {e}")),
+        }
+        for post in &posts {
+            if GEN_CANCEL.load(Ordering::SeqCst) {
+                break;
+            }
+            if made >= count {
+                break;
+            }
+            let id = post.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+            if id == 0 {
+                continue;
+            }
+            // adult-only safety filter: skip any post tagged with underage-related tags
+            let tags_str = post.get("tag_string").and_then(|x| x.as_str()).unwrap_or("");
+            const BANNED: [&str; 12] = ["loli", "shota", "child", "young", "underage", "toddler", "infant", "baby", "aged_down", "middle_school", "elementary_school", "kindergarten"];
+            if tags_str.split_whitespace().any(|w| BANNED.contains(&w)) {
+                skipped += 1;
+                continue;
+            }
+            let ext = post.get("file_ext").and_then(|x| x.as_str()).unwrap_or("jpg").to_ascii_lowercase();
+            if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+                skipped += 1; // videos are skipped ? pictures only
+                continue;
+            }
+            let file_url = post.get("large_file_url").and_then(|x| x.as_str()).filter(|u| !u.is_empty()).or_else(|| post.get("file_url").and_then(|x| x.as_str())).unwrap_or("");
+            if file_url.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let dest = dir.join(format!("web_{id}.{ext}"));
+            if dest.is_file() {
+                continue; // already imported earlier
+            }
+            update_col_job(|j| {
+                j.stage = if is_ar() { format!("{} · {} {}/{} · جارٍ تنزيل الصورة…", name, "تحميل", made + 1, count) } else { format!("{} · downloading {}/{}…", name, made + 1, count) };
+            });
+            match agent.get(file_url).set("User-Agent", "OpenStudio/1.9 (local personal app)").call() {
+                Ok(r) => {
+                    let mut bytes: Vec<u8> = Vec::new();
+                    if r.into_reader().read_to_end(&mut bytes).is_ok() && bytes.len() > 4000 {
+                        if std::fs::write(&dest, &bytes).is_ok() {
+                            made += 1;
+                            update_col_job(|j| {
+                                j.done = made;
+                                j.prog = made as f32 / count as f32;
+                            });
+                        }
+                    }
+                }
+                Err(_) => {
+                    skipped += 1;
+                }
+            }
+            thread::sleep(Duration::from_millis(350));
+        }
+        if err.is_none() && made == 0 {
+            err = Some(ms("no new pictures could be imported (gallery empty, blocked or already imported)", "لم يتم استيراد صور جديدة (المعرض فارغ أو محجوب أو تم استيرادها بالفعل)"));
+        }
+        let stopped = GEN_CANCEL.load(Ordering::SeqCst);
+        update_col_job(|j| {
+            j.running = false;
+            j.note = format!("{} {} ({skipped} {})", tr("imported:", "تم استيراد:"), made, tr("skipped", "تم تخطي"));
+            if stopped {
+                j.stage = ms("stopped", "تم الإيقاف").to_string();
+            } else if let Some(e) = err {
+                j.err = Some(e);
+            } else {
+                j.prog = 1.0;
+                j.stage = ms("import finished", "انتهى الاستيراد").to_string();
+            }
+        });
+        ctx2.request_repaint();
+    });
+    Ok(())
 }
 
 /// Start generating a collection for character `char_idx` (count images). Errors are toast-ready.
@@ -379,10 +501,10 @@ fn draw_col_view(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Actio
                     });
                     ui.add_space(12.0);
 
-                    // ---------- create ----------
+                    // ---------- import from the internet ----------
                     a_card(ui, |ui| {
                         let ch = &COL_CHARS[cur_idx];
-                        a_h3(ui, &format!("{} — {}", T(tr("Create collection", "إنشاء مجموعة")), ch.name), tr("portrait 832×1216 · NSFW tags + tuned negative · saved as PNG", "طولي 832×1216 · وسوم NSFW + نيجاتيف مضبوط · تُحفظ PNG"));
+                        a_h3(ui, &format!("{} — {}", T(tr("Import existing NSFW collection", "استيراد مجموعة NSFW جاهزة")), ch.name), tr("from the internet gallery (Danbooru · explicit) · adult fictional characters only", "من معرض الإنترنت (Danbooru · explicit) · شخصيات خيالية بالغة فقط"));
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(mono(T(tr("How many pictures", "كم صورة")), 11.0, c_muted()));
@@ -393,17 +515,9 @@ fn draw_col_view(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Actio
                                 }
                             }
                             ui.add_space(4.0);
-                            let can = has_model && app.comfy_up && !gen_busy_any() && !running;
-                            let lbl = if is_ar() { format!("توليد مجموعة {} · {} صور", ch.name, app.col_count) } else { format!("Generate {} collection · {} images", ch.name, app.col_count) };
-                            if ui.add_enabled(can, a_button(lbl, true)).clicked() {
-                                actions.push(Action::ColStart);
-                            }
-                            if !has_model {
-                                ui.label(mono(T(tr("NoobAI-XL / Illustrious XL not installed — download one in Runtimes & Models.", "NoobAI-XL / Illustrious XL غير مثبتين — نزّل واحدًا من البرامج والنماذج.")), 10.5, c_amber()));
-                            } else if !app.comfy_up {
-                                ui.label(mono(T(tr("ComfyUI is not ready yet — it unlocks automatically when online.", "ComfyUI غير جاهز بعد — يُفتح تلقائيًا عند الاتصال.")), 10.5, c_amber()));
-                            } else if gen_busy_any() && !running {
-                                ui.label(mono(T(tr("Another job is using the GPU right now — wait for it to finish.", "هناك مهمة أخرى تستخدم الكارت الآن — انتظر حتى تنتهي.")), 10.5, c_amber()));
+                            let lbl = if is_ar() { format!("استيراد {} · {} صور من الإنترنت", ch.name, app.col_count) } else { format!("Import {} collection · {} pictures", ch.name, app.col_count) };
+                            if ui.add_enabled(!running, a_button(lbl, true)).clicked() {
+                                actions.push(Action::ColImport);
                             }
                         });
                         if running {
@@ -412,7 +526,7 @@ fn draw_col_view(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Actio
                             ui.add(egui::ProgressBar::new(frac).text(format!("{}  ·  {:.0}%", T(&jb.stage), frac * 100.0)).desired_width(ui.available_width()).animate(true));
                             ui.add_space(4.0);
                             if ui.add(a_button(T(tr("Stop", "إيقاف")), false)).clicked() {
-                                actions.push(Action::StopAny);
+                                actions.push(Action::ColStop);
                             }
                         }
                         if let Some(e) = &jb.err {
@@ -421,10 +535,10 @@ fn draw_col_view(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Actio
                         }
                         if !jb.note.is_empty() && !running {
                             ui.add_space(2.0);
-                            ui.label(mono(T(&jb.note), 10.5, if jb.err.is_some() { c_amber() } else { c_green() }));
+                            ui.label(mono(T(&jb.note), 10.5, c_green()));
                         }
                         ui.add_space(2.0);
-                        ui.label(mono(T(tr("Uses the installed NoobAI-XL (or Illustrious XL) model, 26 steps, DPM++ 2M Karras — about 30–45 s per picture on this GPU. Pictures are saved in Pictures\\Library\\Colisiumos\\<character>\\.", "يستخدم NoobAI-XL (أو Illustrious XL) المثبّت، 26 خطوة، DPM++ 2M Karras — حوالي 30–45 ثانية للصورة على الكارت ده. تُحفظ الصور في Pictures\\Library\\Colisiumos\\<الشخصية>\\.")), 9.5, c_dim()));
+                        ui.label(mono(T(tr("Downloads existing NSFW art from the Danbooru public gallery for personal offline viewing (needs internet). Only adult fictional characters: loli / shota / child / young tags are always excluded. Artist rights remain with their authors.", "ينزّل صور NSFW موجودة من معرض Danbooru العام للاستخدام الشخصي بدون إنترنت (محتاج اتصال). شخصيات خيالية بالغة فقط: وسوم loli / shota / child / young مستبعدة دائمًا. حقوق الرسومات لأصحابها.")), 9.5, c_dim()));
                     });
                     ui.add_space(12.0);
 
