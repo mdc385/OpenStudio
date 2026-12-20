@@ -23,3 +23,27 @@ Thumbs.db
 .DS_Store
 *.log
 __pycache__/
+
+# release/signing material and local secrets (never commit)
+*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+*.b64
+.env
+.env.*
+android/OpenStudioMobile/android/*.idsig
+dist/android/*.idsig
+*.part
+
+# IDE / tooling junk
+.idea/
+.vscode/
+*.swp
+*.user
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+__pycache__/

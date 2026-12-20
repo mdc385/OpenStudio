@@ -26,13 +26,13 @@ include!("ai_assist.rs");
 // ------------------------------------------------------------------ constants
 const COMFY_URL: &str = "http://127.0.0.1:8188";
 /// Version shown in the UI, sent to the phone and compared with the latest GitHub release.
-const APP_VERSION: &str = "1.7.0";
+const APP_VERSION: &str = "1.8.0";
 const APP_AUTHOR: &str = "mdc385 (Xoventic)";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 
 // ------------------------------------------------------------------ app paths
 // Everything is resolved from the folder that holds OpenStudio.exe, so the exact same binary runs
-// from a dev checkout (D:\OpenStudio\App) and from the installed location
+// from a dev checkout (<repo>\App) and from the installed location
 // (%LOCALAPPDATA%\Programs\OpenStudio):
 //
 //   <app>\OpenStudio.exe        this binary
@@ -7441,44 +7441,71 @@ fn is_newer(latest: &str, current: &str) -> bool {
 }
 
 fn fetch_latest_release() -> Result<Option<UpdateInfo>, String> {
+    // 1) GitHub API (rich: asset list + release notes)
     let a = ureq::AgentBuilder::new().timeout(Duration::from_secs(14)).build();
-    let resp = a
+    if let Ok(resp) = a
         .get(&format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest"))
         .set("User-Agent", "OpenStudio")
         .set("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| format!("GitHub: {e}"))?;
-    let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
-    let tag = v.get("tag_name").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    if tag.is_empty() {
-        return Ok(None);
-    }
-    let version = tag.trim_start_matches(['v', 'V']).to_string();
-    let mut exe_url = None;
-    let mut exe_name = None;
-    let mut apk_url = None;
-    if let Some(arr) = v.get("assets").and_then(|x| x.as_array()) {
-        for it in arr {
-            let name = it.get("name").and_then(|x| x.as_str()).unwrap_or("");
-            let url = it.get("browser_download_url").and_then(|x| x.as_str()).unwrap_or("");
-            let ln = name.to_ascii_lowercase();
-            if ln.ends_with(".exe") && exe_url.is_none() {
-                exe_url = Some(url.to_string());
-                exe_name = Some(name.to_string());
-            }
-            if ln.ends_with(".apk") && apk_url.is_none() {
-                apk_url = Some(url.to_string());
+    {
+        if let Ok(v) = resp.into_json::<serde_json::Value>() {
+            let tag = v.get("tag_name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            if !tag.is_empty() {
+                let version = tag.trim_start_matches(['v', 'V']).to_string();
+                let mut exe_url = None;
+                let mut exe_name = None;
+                let mut apk_url = None;
+                if let Some(arr) = v.get("assets").and_then(|x| x.as_array()) {
+                    for it in arr {
+                        let name = it.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        let url = it.get("browser_download_url").and_then(|x| x.as_str()).unwrap_or("");
+                        let ln = name.to_ascii_lowercase();
+                        if ln.ends_with(".exe") && exe_url.is_none() {
+                            exe_url = Some(url.to_string());
+                            exe_name = Some(name.to_string());
+                        }
+                        if ln.ends_with("-universal.apk") && apk_url.is_none() {
+                            apk_url = Some(url.to_string());
+                        }
+                    }
+                }
+                return Ok(Some(UpdateInfo {
+                    version,
+                    tag,
+                    page_url: v.get("html_url").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    exe_url,
+                    exe_name,
+                    apk_url,
+                    notes: v.get("body").and_then(|x| x.as_str()).unwrap_or("").chars().take(1500).collect(),
+                }));
             }
         }
     }
+    // 2) fallback when the API is rate-limited: follow the public releases/latest redirect
+    let nav = ureq::AgentBuilder::new().timeout(Duration::from_secs(12)).redirects(0).build();
+    let url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
+    let loc = match nav.get(&url).set("User-Agent", "OpenStudio").call() {
+        Ok(r) => r.header("location").map(|s| s.to_string()),
+        Err(ureq::Error::Status(code, r)) if (300..400).contains(&code) => r.header("location").map(|s| s.to_string()),
+        _ => None,
+    };
+    let loc = loc.ok_or_else(|| "GitHub: could not check releases".to_string())?;
+    let tag = loc.rsplit('/').next().unwrap_or("").split(['?', '#']).next().unwrap_or("").to_string();
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    if tag.is_empty() || version.is_empty() || !version.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        return Err("GitHub: unexpected release redirect".into());
+    }
+    let base = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}");
+    let exe_name = format!("OpenStudio-Setup-{version}-win-x64.exe");
     Ok(Some(UpdateInfo {
-        version,
-        tag,
-        page_url: v.get("html_url").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-        exe_url,
-        exe_name,
-        apk_url,
-        notes: v.get("body").and_then(|x| x.as_str()).unwrap_or("").chars().take(1500).collect(),
+        version: version.clone(),
+        tag: tag.clone(),
+        page_url: format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}"),
+        exe_url: Some(format!("{base}/{exe_name}")),
+        exe_name: Some(exe_name),
+        apk_url: Some(format!("{base}/OpenStudio-{version}-universal.apk")),
+        notes: String::new(),
     }))
 }
 

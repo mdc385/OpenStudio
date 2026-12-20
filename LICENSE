@@ -1,42 +1,74 @@
-OpenStudio License 1.0 — Free Use with Credit
-=============================================
+Open Studio License 1.1
 
-Copyright (c) 2026 mdc385 (Xoventic) <https://github.com/mdc385>
-Project: OpenStudio — https://github.com/mdc385/OpenStudio
+Copyright (c) 2026 mdc385 (Xoventic). All rights reserved except as expressly granted below.
 
-Author & creator: mdc385 (Xoventic).
+Project:       Open Studio (OpenStudio) — https://github.com/mdc385/OpenStudio
+Owner:         mdc385 (Xoventic)
+Original author: mdc385 (Xoventic)
 
-1. FREE USE
-   You may use, copy, modify, merge, publish, distribute, sublicense and/or sell copies of
-   this software and its source code, in full or in part, for personal or commercial
-   purposes, at no cost and without asking for permission. You may build your own apps or
-   products on top of it and keep them closed or open — that is entirely up to you.
+This license applies to the original source code, documentation, design, and
+branding of Open Studio created by mdc385 (Xoventic). Third-party components
+included with or used by the project remain under their own licenses (see
+section 4).
 
-2. CREDIT THE AUTHOR (the only condition)
-   Every copy, public distribution, published modification or product that uses this
-   software (or a substantial part of it) must give clear credit to the original author:
-   "mdc385 (Xoventic)" — and where reasonable include a link to the original project:
-   https://github.com/mdc385/OpenStudio
-   You may not claim that you created the original OpenStudio project, nor remove or hide
-   this credit.
+1. GRANT OF USE
+   Subject to the terms of this license, you are granted a limited, revocable,
+   non-exclusive, non-transferable, royalty-free permission to access and view
+   the source code and to use, run, and modify it for your own personal,
+   non-commercial purposes, including building the application for your own
+   private use.
 
-3. INCLUDED COMPONENTS
-   The installer and the app download and/or bundle third-party components that keep their
-   own licenses and are not covered by this license:
-   - ComfyUI (GPL-3.0) — https://github.com/Comfy-Org/ComfyUI
-   - ComfyUI-GGUF (Apache-2.0) — https://github.com/city96/ComfyUI-GGUF
-   - Python, PyTorch, diffusers, accelerate, gguf and other packages installed by pip
-   - 7-Zip standalone console (7zr.exe, LGPL) — https://www.7-zip.org
-   - Inter, IBM Plex Sans Arabic, JetBrains Mono and Lucide fonts/icons (OFL / ISC)
-   The AI models are NOT part of this software: they are downloaded separately by the user
-   from their original publishers and are governed by their own model licenses.
+2. RESTRICTIONS
+   You may NOT, without the prior written permission of mdc385 (Xoventic):
+   a) sell, resell, license, sublicense, rent, lease, or otherwise commercially
+      exploit the source code, the application, or any derivative work;
+   b) redistribute, publish, sublicense, or commercially distribute the source
+      code, the application, or any derivative work, in whole or in part,
+      whether modified or unmodified, including by uploading it to app stores,
+      package repositories, or other distribution platforms;
+   c) use the project or any derivative work in unauthorized products or
+      services, or in any way that misrepresents its origin;
+   d) remove, alter, or obscure this license, any copyright notice, attribution,
+      or branding of the owner.
 
-4. NO WARRANTY
-   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
-   INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
-   PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY CLAIM,
-   DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-   FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-   SOFTWARE.
+3. OWNERSHIP AND ATTRIBUTION
+   Ownership, copyright, and all intellectual property rights in Open Studio —
+   including its original source code, architecture, documentation, visual
+   design, and branding — remain exclusively with mdc385 (Xoventic). Nothing in
+   this license transfers ownership to you.
+   Any permitted reference to the project must credit "mdc385 (Xoventic)" and
+   link to https://github.com/mdc385/OpenStudio.
 
-5. BY INSTALLING OR USING OPENSTUDIO YOU AGREE TO THESE TERMS AND THE CREDIT CONDITION.
+4. THIRD-PARTY COMPONENTS
+   Open Studio uses, bundles, or depends on third-party components including
+   open-source Rust crates (egui/eframe, wgpu, image, ureq, serde, tungstenite,
+   jni, android-activity and others), fonts (IBM Plex Sans Arabic, Inter, JetBrains
+   Mono), Lucide icons, and the 7-Zip console tool (7zr.exe). Each of these
+   components remains the property of its respective authors and is governed by
+   its own license; this license does not claim any ownership over them, and
+   nothing here limits your rights under those licenses.
+   AI models, ComfyUI, Python/PyTorch/diffusers, llama.cpp and the assistant
+   model files are not distributed with Open Studio: the application downloads
+   them at the user's request from their original publishers, and their use is
+   subject to their respective licenses and terms.
+
+5. TERMINATION
+   This license and the permissions granted under it terminate automatically if
+   you breach any of its terms. Upon termination you must stop using the
+   project and destroy all copies in your possession or control.
+
+6. NO WARRANTY
+   OPEN STUDIO IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS
+   FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT.
+
+7. LIMITATION OF LIABILITY
+   IN NO EVENT SHALL THE OWNER OR CONTRIBUTORS BE LIABLE FOR ANY CLAIM, DAMAGES,
+   OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE,
+   ARISING FROM, OUT OF, OR IN CONNECTION WITH THE PROJECT OR THE USE OF THE
+   PROJECT.
+
+8. PERMISSION REQUESTS
+   Requests for any use not granted by this license (including commercial
+   licensing or redistribution permission) must be obtained in writing from
+   mdc385 (Xoventic) via https://github.com/mdc385.

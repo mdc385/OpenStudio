@@ -23,7 +23,7 @@ use std::thread;
 use std::time::Duration;
 
 const APP_NAME: &str = "OpenStudio";
-const APP_VERSION: &str = "1.7.0";
+const APP_VERSION: &str = "1.8.0";
 const PUBLISHER: &str = "mdc385 (Xoventic)";
 const APP_EXE: &[u8] = include_bytes!("../../../dist/OpenStudio.exe");
 const WORKER_PY: &[u8] = include_bytes!("../../sana_sprint_server.py");
@@ -548,7 +548,7 @@ impl eframe::App for SetupApp {
                     ui.add_space(8.0);
                     ui.checkbox(
                         &mut self.accept,
-                        RichText::new("I accept the License & Terms and Conditions (free to use — credit the author mdc385 (Xoventic))").size(14.0).color(TEXT),
+                        RichText::new("I accept the Open Studio License (non-commercial use only — © mdc385 (Xoventic))").size(14.0).color(TEXT),
                     );
                     ui.add_space(6.0);
                     ui.label(RichText::new("The installer adds OpenStudio to your user folder (no administrator rights needed), creates Pictures\\Library and lets you pick the official models to download inside the app. Models are not bundled.").size(12.0).color(DIM));

@@ -6,8 +6,8 @@
 // mixing in fresh twists so the suggestions keep evolving as the history grows.
 //
 // Included by:
-//   D:\ZImage\App\studio\src\main.rs              (include!("../../../shared/prompt_algo.rs"))
-//   D:\ZImage\Mobile\OpenStudioMobile\src\lib.rs  (include!("../../../shared/prompt_algo.rs"))
+//   windows/studio/src/main.rs              (include!("../../../shared/prompt_algo.rs"))
+//   android/OpenStudioMobile/src/lib.rs  (include!("../../../shared/prompt_algo.rs"))
 
 #[derive(Clone, Debug, Default)]
 pub struct PromptSample {

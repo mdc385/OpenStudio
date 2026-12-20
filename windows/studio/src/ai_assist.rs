@@ -1482,7 +1482,7 @@ fn stage_comfy_input(src: &str) -> Result<String, String> {
     Ok(name)
 }
 
-/// rename, or copy + delete when the destination is on another drive (Library lives on C:, temp on D:)
+/// rename, or copy + delete when the destination is on another drive (Library lives on C:, temp on the repo drive)
 fn move_across_disks(src: &str, dst: &std::path::Path) -> Result<(), String> {
     if std::fs::rename(src, dst).is_ok() {
         return Ok(());

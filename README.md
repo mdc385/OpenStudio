@@ -1,123 +1,424 @@
-# OpenStudio
+<p align="center">
+  <img src="docs/branding/banner.png" alt="OpenStudio — Local AI Image Studio for Windows + Android Remote" width="100%" />
+</p>
 
-**Local AI image studio for Windows + Android remote.** 100% Rust (egui/eframe + wgpu). Your images are generated on **your own PC** with local models — the phone is just the remote control over Wi‑Fi. No cloud, no accounts, no telemetry.
+<h1 align="center">OpenStudio</h1>
 
-Created & maintained by **mdc385 (Xoventic)** · [Free to use with credit](LICENSE)
+<p align="center">
+  <b>Local AI image studio for Windows with an Android remote — 100% Rust, private, LAN-only.</b><br/>
+  Your images are generated on your own PC; your phone writes the prompts, picks the model and keeps the results.
+</p>
 
-[![License: free use with credit](https://img.shields.io/badge/license-free%20use%20with%20credit-ffa94d)](#license)
-[![Windows](https://img.shields.io/badge/Windows%2010%2F11-x64-3b82f6)](#-download)
-[![Android](https://img.shields.io/badge/Android%207.0%2B-3ddc84)](#-download)
-[![Rust](https://img.shields.io/badge/Rust-100%25-b7410e)](#repository-layout)
+<p align="center">
+  <a href="https://github.com/mdc385/OpenStudio/releases/latest"><img src="https://img.shields.io/badge/release-v1.8.0-ffa94d?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.8.0" /></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-3b82f6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
+  <img src="https://img.shields.io/badge/Android-7.0%2B-3ddc84?style=for-the-badge&logo=android&logoColor=white" alt="Android 7.0+" />
+  <img src="https://img.shields.io/badge/Rust-100%25-b7410e?style=for-the-badge&logo=rust&logoColor=white" alt="100% Rust" />
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/license-Custom%20non--commercial-8b5cf6?style=flat-square&logo=opensourceinitiative&logoColor=white" alt="License" />
+  <img src="https://img.shields.io/badge/owner-mdc385%20%C2%B7%20Xoventic-ffa94d?style=flat-square" alt="Owner mdc385 · Xoventic" />
+  <img src="https://img.shields.io/badge/models-4%20families-22d3ee?style=flat-square" alt="4 model families" />
+  <img src="https://img.shields.io/badge/cloud-none-4ade80?style=flat-square" alt="No cloud" />
+</p>
+
+<p align="center">
+  <a href="#features">Features</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#download--install">Install</a> ·
+  <a href="#usage-guide">Usage</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#technologies--dependencies">Tech</a> ·
+  <a href="#build-from-source">Build</a> ·
+  <a href="#changelog">Changelog</a> ·
+  <a href="#license--ownership">License</a> ·
+  <a href="#-العربية">العربية</a>
+</p>
 
 ---
 
-## ✨ Features
+## Overview
 
-| | |
-|---|---|
-| 🖥️ **Windows app** | Borderless custom title bar, tabs, command palette (Ctrl+K), light/dark themes, full **English + العربية (RTL)** with IBM Plex Sans Arabic. |
-| 🎨 **4 great models** | **Z-Image-Turbo 6B** (fast · 8 steps), **Illustrious XL v17** (anime · 28 steps), **Sana-Sprint 0.6B** (ultra fast · 2 steps · 1024 px, via a local diffusers worker) and **NoobAI-XL v1.1** (SDXL · 30 steps · trained on the full Danbooru + e621 tag sets — best-in-class anime / cartoon / NSFW detail and the strongest prompt understanding, with natural language and tags both working). |
-| 📦 **Runtimes & Models screen** | The installer ships only the app. Open the download button in the title bar → **one click** installs the runtime (ComfyUI + Python + PyTorch + diffusers + GGUF loader) and downloads any or all of the four models. Remove a model at any time to free space. Everything lives inside the app folder. |
-| 🖼️ **Local Library** | Every generated image is saved automatically in `Pictures\Library` with a sidecar JSON (prompt, model, size, seed, time). Justified gallery with **model filter chips + counts**, **prompt search**, **newest/oldest sort**, model chips for Z-Image / Illustrious / Sana / NoobAI, viewer with keyboard ←/→, copy prompt, reveal in Explorer, NSFW toggle, created date and **Delete** (confirm tap → PNG + sidecar moved to the Recycle Bin). |
-| 🩺 **PC fit check for every model** | **Runtimes & Models** reads your real hardware — GPU name + VRAM + driver, CPU model/cores/threads, RAM and free space on the app drive — and labels **each model**: **Fits your PC**, **Low VRAM · slower**, **VRAM too low**, **Needs more RAM**, **Not enough disk** or **GPU not supported**, with a per-part check line (VRAM 8/12 GB · RAM 32/16 GB · Disk 226/10 GB · CPU 12T). Downloads are disabled when the disk can't hold the model, the model dropdown shows the same fit hint, and the Model & System popup adds a **Model fit** section. |
-| 📱 **Android app** | Connects to your PC automatically on the same Wi‑Fi (UDP discovery + saved endpoint), shows **only the models your PC actually has installed** — download a model on the PC and it appears on the phone instantly. Native device keyboard with a **real selectable prompt editor** — tap to move the caret, drag / double-tap / long-press to select, **Cut · Copy · Paste · Select all · Clear** pills, a one-tap **× Clear** button, reliable backspace/delete and composing (also in Rename chat). Background generation with notification, full-screen viewer, share/download to `Pictures/Library`. Runs on **Android 7.0 (API 24) and newer**, with a GLES fallback for devices without Vulkan. |
-| 🔤 **Prompt editor polish (Android 1.7.0)** | Typing, deleting and Backspace in the prompt stay rock-solid (native keyboard edits always resync, no stale-echo races); **tap outside the composer to close the keyboard**, Back closes the selection menu first, then the keyboard, then minimizes; overlays (sheets, pickers, menus, viewer) never pass taps through to the prompt below them; redesigned draggable **Settings / About** sheets (no X — drag the top handle or tap outside), compact organized notifications, a new Searching-for-PC card and an in-app update installer. |
-| 🤖 **AI Studio (internal, uncensored)** | Optional local assistants for **NoobAI / Illustrious**, reachable from **Settings → AI Studio**: **Prompt Director** (Huihui-Qwen3.5-4B-abliterated, 2.7 GB) turns English/Arabic requests — explicit NSFW included, never refuses or censors — into proper Danbooru tags and **follow-up edits** of the previous picture (same seed + img2img, keeps the character/pose you liked); **Vision Researcher & Judge** (Huihui-Qwen3-VL-4B-abliterated, 3.3 GB) looks at Danbooru samples when a character is named (wiki + tags + samples cached locally), writes the design, and picks the best of **3 takes** (Best of 3 ON by default). They are **tools only — no chat, no persona**, killed after each step, never listed as image models or exposed to the phone. **LoRA** support: drop `.safetensors` into `models\loras` (or import in AI Studio) — the Director auto-picks compatible ones by trigger words (`models/loras` → `LoraLoader`, up to 3, with weights). Without the assistants a built-in rule planner still handles common follow-ups and colours. |
-| 🧩 **Home-screen widgets** | **OpenStudio Quick** (4×2): live status (`● PC connected` + current model) with **+ Create**, **Voice** and **Library** buttons — Create opens a fresh chat with the keyboard, Voice starts dictation immediately, Library opens your gallery. **OpenStudio Recent** (3×2): shows your newest generated image, updates automatically when a new image lands, tap to open the Library. |
-| 💬 **Conversations** | Every chat is saved on the phone and restored on the next launch (text + metadata in `chats.json`, images loaded lazily from your Library). A **3-dot button** on each chat in the sidebar offers **Rename** (with the device keyboard) and **Delete** (tap again to confirm; deleting the chat that is generating stops its job first). The active chat's title shows in the top bar, and the first prompt names the chat automatically. |
-| ◀️ **Back button** | The Android Back button / gesture closes the top-most surface first — rename dialog, 3-dot menu, viewer, Library, sheet, sidebar or keyboard — and only sends the app to the background when nothing is open, instead of closing it. |
-| 🎤 **Voice → text** | Tap the microphone button in the composer (or the widget's *Voice* button) and speak — partial words appear live in a listening pill, the final text is inserted into the prompt, in English or Arabic. Uses the device's own speech recognizer, asks for microphone permission the first time, and degrades with clear messages when no recognizer is available (you can still use your keyboard's mic key). |
-| 🔒 **NSFW lock** | Mark any image NSFW; locked images are hidden until you enter the secret code **385** (session unlock, also re-lock). Same on desktop, phone and in the gallery. |
-| 📊 **Model & System monitor** | Live CPU, GPU (load + temperature), RAM, VRAM, disk bars, current model + ComfyUI status, rolling model log (click the VRAM meter in the title bar). |
-| 🔌 **Power card** | Stop the servers & free GPU VRAM, or shut down the PC, straight from the title bar. |
-| 🔄 **Built-in updates** | Windows app checks GitHub Releases and offers an **Update** button right inside the app (downloads and runs the new installer). Android shows the available version in **Settings → Update** (or a green **✓ No update** when you're on the latest version; it re-checks automatically when you open Settings) and opens the new APK download from the GitHub release. | Android 1.7.0 downloads the new APK **inside the app** with a progress bar and opens the system installer directly — no browser, no leaving the app — after a one-time *Install unknown apps* permission; when you are already up to date Settings just shows a green **up to date** card (checked automatically in the background, with a redirect-based fallback when the GitHub API is rate-limited).
-| 🧹 **Clean installer & uninstaller** | Terms & license page → extract/install screen ("All done") → checkboxes for a Desktop shortcut and Launch. Uninstall from Windows *Apps & Features* or the app: choose **keep models & runtime** (reinstall reuses them instantly) or **remove everything**. `Pictures\Library` is never deleted. |
-| ⚡ **Smooth & fast** | 100% Rust on both ends; the Android client is event-driven (0 frames idle, 60 fps while animating, instant typing wake, cached thumbnails). |
+**OpenStudio** is a complete local AI image studio. The **Windows app** manages the runtimes, models, prompt editing, generation, the image Library and an optional offline **AI Studio** assistant. The **Android app** is a fast native remote that connects to the PC over Wi‑Fi, mirrors only the models actually installed on the PC, and lets you generate, edit follow-ups, save, share and keep everything in one place.
 
-## 📥 Download
+- **No cloud, no accounts** — every image is generated on your own GPU/PC with ComfyUI.
+- **100% Rust** on both ends (egui/eframe + wgpu, zero WebView on Android).
+- **4 model families**: Z‑Image‑Turbo 6B, Illustrious XL v17, Sana‑Sprint 0.6B and NoobAI‑XL v1.1.
+- **Optional AI Studio (1.6+)**: an internal uncensored Prompt Director (Qwen3.5‑4B abliterated) and Vision researcher/judge (Qwen3‑VL‑4B abliterated) that understand English & Arabic prompts, research characters, edit previous images and pick the best of 3 takes.
+- **True in-app updates** on Android (1.7+): downloads the new APK and opens the system installer directly.
 
-Grab the latest builds from **[GitHub Releases](https://github.com/mdc385/OpenStudio/releases/latest)**:
+<p align="right"><sub>Created & maintained by <b>mdc385</b> · Xoventic</sub></p>
 
-| Platform | File | Notes |
+---
+
+## Features
+
+<table>
+<tr><td width="50%" valign="top">
+
+### 🖥️ Windows app
+- Borderless custom window, tabs, command palette (`Ctrl+K`), light/dark themes
+- Full **English + العربية (RTL)** with IBM Plex Sans Arabic
+- **Runtimes & Models** manager: one-click ComfyUI runtime install, per-model download with resume/progress, remove
+- **PC fit check** for every model (GPU + VRAM + driver, CPU, RAM, disk)
+- **Local Library** in `Pictures\Library`: justified gallery, model filters + counts, prompt search, sorting, full viewer, Recycle Bin delete, NSFW lock
+- Live **Model & System monitor**, Power card (stop servers / shut down PC)
+- Built-in update downloader (GitHub Releases)
+
+### 🤖 AI Studio (1.6+, internal offline assistants — never chat)
+- **Prompt Director** — Qwen3.5‑4B‑abliterated GGUF: turns English/Arabic requests (explicit NSFW included, never refuses) into proper Danbooru tags for NoobAI / Illustrious
+- **Vision Researcher & Judge** — Qwen3‑VL‑4B‑abliterated: studies real sample images, writes character design sheets, judges the best of 3 takes
+- **Character research** — Danbooru wiki/tags + Wikipedia + DuckDuckGo + sample images, cached locally
+- **Follow-up edits** — “make her hair red”, “remove the dress”, “same girl on a beach” edit the previous image (same seed, img2img, old attribute moved to the negative)
+- **Best of 3** (ON by default) with vision judge, configurable
+- **LoRA support** — drop `.safetensors` into `models\loras` or import in AI Studio, auto-picked by trigger words
+- Optional models: `llama.cpp` runtime 31 MB · Director 2.7 GB · Vision 3.3 GB
+
+</td><td width="50%" valign="top">
+
+### 📱 Android remote
+- Connects automatically over Wi‑Fi (UDP discovery + saved endpoint)
+- Shows **only the models installed on the PC**
+- Native device keyboard with a real selectable prompt editor (tap caret, drag / double-tap / long-press select, **Cut · Copy · Paste · Select all · Clear**, × Clear button)
+- **Tap outside the composer to close the keyboard**; robust IME sync that survives different keyboards
+- Background generation with foreground service + completion notification
+- **Conversations** saved (`chats.json`) with lazy image reload, 3‑dot menu (rename / delete)
+- **Local Library** on the phone, save to `Pictures/Library`, share sheet
+- **Home-screen widgets**: Quick 4×2 (status + Create/Voice/Library), Recent 3×2
+- **Voice → text** dictation (English & Arabic)
+- NSFW content lock
+- **In-app update installer (1.7+)**: auto-checks GitHub, downloads the APK with progress and opens the system package installer directly — no browser
+- Full Arabic RTL, light/dark themes, **Android 7.0+ (API 24)**, arm64‑v8a · armeabi‑v7a · x86_64
+
+</td></tr>
+</table>
+
+### Model families
+
+| Model | Size | Type | Strengths |
+|---|---|---|---|
+| **Z‑Image‑Turbo 6B** | ~11.5 GB | GGUF + Qwen3‑4B encoder | Fast natural-language generation, 8 steps |
+| **Illustrious XL v17** | ~6.9 GB | SDXL anime checkpoint | Danbooru tags, character accuracy, 28 steps |
+| **Sana‑Sprint 0.6B** | ~7.8 GB | Diffusers worker | Ultra-fast 2-step generation via local Python worker |
+| **NoobAI‑XL v1.1** | ~7.1 GB | SDXL anime/cartoon checkpoint | Danbooru + e621 tags, NSFW capable, 30 steps |
+
+> Models, ComfyUI and optional AI runtimes are **not bundled** — they are downloaded on demand from their original publishers by the app.
+
+---
+
+## Screenshots
+
+<table>
+<tr>
+  <td align="center" width="33%"><img src="docs/screenshots/windows-runtimes.jpg" alt="Runtimes & Models" /><br/><sub><b>Runtimes & Models</b> — install runtime, models, PC fit check</sub></td>
+  <td align="center" width="33%"><img src="docs/screenshots/windows-library.jpg" alt="Windows Library" /><br/><sub><b>Library</b> — filters, search, sort, viewer</sub></td>
+  <td align="center" width="33%"><img src="docs/screenshots/windows-system.jpg" alt="Model & System monitor" /><br/><sub><b>Model & System</b> — CPU/GPU/VRAM live monitor</sub></td>
+</tr>
+<tr>
+  <td align="center" width="20%"><img src="docs/screenshots/android-home.jpg" alt="Android home" /><br/><sub><b>Android home</b></sub></td>
+  <td align="center" width="20%"><img src="docs/screenshots/android-result.jpg" alt="Android result" /><br/><sub><b>Generated result</b></sub></td>
+  <td align="center" width="20%"><img src="docs/screenshots/android-library.jpg" alt="Android library" /><br/><sub><b>Phone Library</b></sub></td>
+  <td align="center" width="20%"><img src="docs/screenshots/android-chat-menu.jpg" alt="Android chat menu" /><br/><sub><b>Chat menu</b></sub></td>
+  <td align="center" width="20%"><img src="docs/screenshots/android-widgets.jpg" alt="Home-screen widgets" /><br/><sub><b>Home-screen widgets</b></sub></td>
+</tr>
+</table>
+
+---
+
+## Download & Install
+
+Grab the latest build from **[GitHub Releases](https://github.com/mdc385/OpenStudio/releases/latest)**. Every release ships exactly four files:
+
+| # | File | Platform | Description |
+|---|---|---|---|
+| 1 | `OpenStudio-Setup-1.8.0-win-x64.exe` | Windows 10/11 x64 | Standard installer (no admin rights — installs to `%LOCALAPPDATA%\Programs\OpenStudio`) |
+| 2 | `OpenStudio-1.8.0-universal.apk` | Android 7.0+ | Universal APK — arm64-v8a + armeabi-v7a + x86_64 |
+| 3 | `OpenStudio-1.8.0-arm64-v8a.apk` | Android 7.0+ | ARM64 only — modern phones |
+| 4 | `OpenStudio-1.8.0-armeabi-v7a.apk` | Android 7.0+ | ARMv7 only — older 32-bit devices |
+
+### Requirements
+
+| | Minimum | Recommended |
 |---|---|---|
-| Windows 10/11 x64 | `OpenStudio-Setup-1.7.0.exe` | Installer (≈25 MB). No admin rights needed — installs to `%LOCALAPPDATA%\Programs\OpenStudio`. |
-| Android 7.0+ | `OpenStudio-1.7.0.apk` | Signed APK (arm64-v8a phones + x86_64 emulator). |
+| PC GPU | NVIDIA with CUDA (6 GB VRAM) | 8 GB+ VRAM (e.g. RTX 3060 / 4070) |
+| PC RAM / Disk | 16 GB / 30 GB free | 32 GB / 80 GB free (all models + AI Studio) |
+| OS | Windows 10 x64 | Windows 11 x64 |
+| Phone | Android 7.0 (API 24), same Wi‑Fi | Android 10+ |
 
-> **Models and runtimes are not bundled.** After installing the Windows app, press the **download icon** next to the VRAM meter in the title bar → **Runtimes & Models** → *Install* the runtime (~2 GB download) and *Download* the models you want (Z-Image-Turbo 9.8 GB, Illustrious XL 6.9 GB, Sana-Sprint 7.8 GB, NoobAI-XL 7.1 GB). Downloads are resumable and can be removed individually at any time. A CUDA/NVIDIA GPU with ~8 GB VRAM is recommended.
+### Quick start
 
-## 🚀 Quick start
+1. **PC** — run `OpenStudio-Setup-1.8.0-win-x64.exe`, accept the license, choose **Desktop shortcut** / **Launch**, then in **Runtimes & Models** install the runtime and download a model.
+2. **Phone** — install the APK that matches your device (or the universal one). Open it: it finds the PC automatically on the same Wi‑Fi (or set the IP in *Settings → PC connection*).
+3. Type a prompt and press send — the image is generated on the PC, shown on the phone and saved to both libraries.
+4. Keep apps updated: Windows via **Runtimes & Models → Update**, Android via **Settings → Software Update** (downloads and installs right inside the app).
 
-1. **PC** — run `OpenStudio-Setup-1.7.0.exe`, accept the terms, pick Desktop shortcut / Launch, then in the app's **Runtimes & Models** screen install the runtime and download a model. The app automatically starts ComfyUI (and the SANA worker when needed) and opens the LAN server on `:8765`.
-2. **Phone** — install `OpenStudio-1.7.0.apk`. Open it: it finds the PC on the same Wi‑Fi automatically (or set the IP in *Settings → PC Connection*). The model chip in the composer lists only the models installed on your PC.
-3. Type a prompt and hit send — the image is generated on the PC, shown on the phone, and saved to the phone's own Library and to `Pictures\Library` on the PC.
-4. New versions appear in-app (Windows: **Runtimes & Models → Update**; Android: **Settings → Update**). You can also star/watch this repo on GitHub.
+---
 
-## 📁 Repository layout
+## Usage guide
+
+### Windows
+
+| Step | Where | What happens |
+|---|---|---|
+| 1 | Title bar **download icon** | Opens **Runtimes & Models** (runtime, models, THIS PC fit check, update, uninstall) |
+| 2 | Runtimes & Models → **Install** | Installs ComfyUI + Python + PyTorch (CUDA) + diffusers + GGUF loader |
+| 3 | Runtimes & Models → **Download** | Downloads a model into `<app>\models` (restart-safe, resumable) |
+| 4 | **Model chip** in composer | Choose model · aspect ratio · generate |
+| 5 | **Library** (sidebar) | Browse, filter, search, open viewer, delete to Recycle Bin |
+| 6 | **Settings** | Theme, language (EN/AR), default model, update check |
+| 7 | **Settings → Open AI Studio** | Optional assistants: Prompt Director, Vision, research, Best of 3, LoRAs |
+
+**Prompt tips**
+- NoobAI / Illustrious: write what you want in English or Arabic — the Director turns it into Danbooru tags. Without it, simple tag prompts work.
+- Follow-ups in the same chat: “make her hair red”, “remove her jacket”, “put her on a beach at sunset” edit the previous picture.
+- Named characters (“Ganyu in a red dress”): the app researches them once (wiki + sample images) and caches the design sheet.
+
+### Android
+
+- **Generate**: model chip → pick only models installed on your PC; size chip → aspect ratio; type or dictate the prompt; send.
+- **Prompt editor**: tap to place the caret, drag or double-tap / long-press to select, use the floating **Cut · Copy · Paste · Select all · Clear** menu; the leading button becomes **×** to clear everything.
+- **Keyboard**: tap anywhere outside the composer to dismiss it; Back closes menus → keyboard → then minimizes the app.
+- **Chats**: hamburger menu → chats with 3‑dot menu (rename / delete); tap + for a new chat.
+- **Library**: everything generated is saved on the phone; viewer offers Download (to `Pictures/Library`), Share, NSFW lock and Use prompt.
+- **Widgets**: add *OpenStudio Quick* or *OpenStudio Recent* from your launcher's widget picker.
+- **Settings**: connection card (Find again / Forget PC / manual IP), appearance, language, animations, **Software Update** (auto-checks; shows *You're up to date* or *Update available → Download & install*) and About.
+
+---
+
+## Architecture
 
 ```
-windows/
-  studio/              Windows app — Rust crate (src/main.rs, assets/fonts/icons/model icons)
-  installer/           Installer + uninstaller — Rust crate (License → Install → Done wizard)
-  sana_sprint_server.py  local diffusers worker for Sana-Sprint (127.0.0.1:8189)
-  README.md            Windows app, runtime & model details, build instructions
-android/
-  OpenStudioMobile/    Android app — Rust crate (src/lib.rs, JNI bridge, device IME)
-  build_apk.py         builds classes.dex, packages both ABIs, aligns & signs the APK
-  README.md            Android details, API, build instructions
-assets/                Shared source assets (app icons, fonts, model icons)
-docs/screenshots/      Screenshots used in this README
-LICENSE                OpenStudio License 1.0 — free use with credit
+┌──────────────────────────── PC (Windows) ────────────────────────────┐
+│  OpenStudio.exe  (Rust · egui/eframe · wgpu)                         │
+│   ├─ Studio UI (chat, Library, Runtimes & Models, AI Studio)         │
+│   ├─ Model / runtime manager → downloads into <app>\models, <app>\runtimes
+│   ├─ Local HTTP API (127.0.0.1:8765)  ← phone over LAN (code auth)   │
+│   ├─ ComfyUI manager (port 8188) + Sana-Sprint worker (port 8189)    │
+│   ├─ AI Studio (optional, on demand):                                │
+│   │    llama-server (Vulkan/CPU, random port, killed after each step)│
+│   │    Prompt Director · Vision Researcher & Judge                   │
+│   └─ Library: %USERPROFILE%\Pictures\Library  (PNG + JSON sidecar)   │
+└──────────────────────────────────────────────────────────────────────┘
+             ▲  Wi-Fi (LAN only): UDP discovery 45678 · HTTP 8765
+             ▼
+┌──────────────────── Android phone (Rust · egui · wgpu) ──────────────┐
+│  MainActivity (NativeActivity) → libopenstudio_mobile.so             │
+│   ├─ Chat UI, Prompt editor (hidden EditText IME bridge), sidebar    │
+│   ├─ Library (local files), viewer, share/download                     │
+│   ├─ Service & notifications, widgets (Quick / Recent)               │
+│   └─ Java bridge: Bridge.java · MainActivity · Widgets · ApkProvider │
+└──────────────────────────────────────────────────────────────────────┘
 ```
 
-## 🛠️ Build from source
+### Repository layout
 
-Prerequisites: Rust (stable) and, for Android, the Android SDK/NDK 28 + JDK 17.
+```
+OpenStudio/
+├── windows/
+│   ├── studio/                  Windows app (Rust crate)
+│   │   ├── src/main.rs          UI, HTTP API, generation pipeline, manager
+│   │   ├── src/ai_assist.rs     Prompt Director, Vision, research, LoRAs, edits
+│   │   ├── src/prompt_algo.rs   shared smart prompt-suggestion engine
+│   │   ├── build.rs · Cargo.toml · assets/
+│   ├── installer/               Installer & uninstaller crate
+│   │   ├── src/main.rs · build.rs · Cargo.toml
+│   ├── sana_sprint_server.py    Local diffusers worker for Sana-Sprint
+│   └── README.md
+├── android/
+│   ├── OpenStudioMobile/        Android app crate (cdylib)
+│   │   ├── src/lib.rs           UI, networking, chats, library, updates
+│   │   ├── src/abridge_android.rs  JNI bridge (Rust side)
+│   │   ├── src/prompt_algo.rs · src/main.rs
+│   │   ├── android/AndroidManifest.xml · java/ · res/
+│   ├── build_apk.py             Packages universal / arm64-v8a / armeabi-v7a APKs
+│   └── README.md
+├── assets/                      Shared source icons, fonts, model icons
+├── docs/
+│   ├── branding/banner.png      GitHub banner
+│   └── screenshots/             App screenshots
+├── .github/workflows/release.yml  CI: builds all 4 release artifacts
+├── LICENSE                      Open Studio License 1.1 (custom, mdc385 / Xoventic)
+├── THIRD_PARTY_NOTICES.md       Third-party components & licenses
+└── README.md
+```
+
+---
+
+## Technologies & dependencies
+
+| Layer | Technology | License |
+|---|---|---|
+| Windows app | Rust · `eframe` / `egui` · `wgpu` | MIT / Apache‑2.0 |
+| Windows app helpers | `image` · `ureq` (rustls) · `serde` / `serde_json` · `tungstenite` · `unicode-bidi` · `winresource` | MIT / Apache‑2.0 |
+| Android app | Rust · `eframe` / `egui` · `wgpu` · `jni` · `android-activity` | MIT / Apache‑2.0 |
+| Android build | `aapt2` · `d8` · `apksigner` · `zipalign` (Android SDK) · JDK 17 | Apache‑2.0 / GPL‑2.0 (OpenJDK) |
+| Image generation | ComfyUI + PyTorch + diffusers (downloaded runtime) | GPL‑3.0 / BSD‑3‑Clause / Apache‑2.0 |
+| Models | Z‑Image‑Turbo, Illustrious XL, Sana‑Sprint, NoobAI‑XL (downloaded) | Their respective model licenses |
+| AI Studio (optional) | `llama.cpp` · Huihui‑Qwen3.5‑4B‑abliterated · Huihui‑Qwen3‑VL‑4B‑Instruct‑abliterated (downloaded) | MIT · Apache‑2.0 |
+| Fonts | IBM Plex Sans Arabic (SIL OFL 1.1) · Inter (SIL OFL 1.1) · JetBrains Mono (SIL OFL 1.1) | SIL OFL 1.1 |
+| Icons | Lucide icons | ISC |
+| Utility | 7‑Zip console `7zr.exe` (runtime extraction on Windows) | LGPL‑2.1 (unRAR restriction) |
+
+See **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)** for details and links.
+
+---
+
+## Build from source
+
+### Prerequisites
+- Rust stable (`rustup`), targets: `x86_64-pc-windows-msvc`, `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`
+- Visual Studio C++ build tools (Windows)
+- Android SDK + NDK 28 + JDK 17 (for the APKs) — set `ANDROID_HOME` and `JAVA_HOME`
+
+### Windows app + installer
 
 ```powershell
-# Windows app + installer
+# 1) app
 cd windows\studio
 cargo build --release --bin OpenStudio
-..\..\dist\mkdir            # keep the built app where the installer embeds it from
-Copy-Item target\release\OpenStudio.exe ..\..\dist\OpenStudio.exe
+copy target\release\OpenStudio.exe ..\..\dist\OpenStudio.exe
+
+# 2) installer (embeds ..\..\dist\OpenStudio.exe)
 cd ..\installer
-cargo build --release       # -> OpenStudio-Setup.exe (embeds dist\OpenStudio.exe + the worker script)
+$env:CARGO_TARGET_DIR = "..\studio\target"
+cargo build --release
+copy ..\studio\target\release\OpenStudio-Setup.exe ..\..\dist\OpenStudio-Setup-1.8.0-win-x64.exe
 ```
+
+### Android APKs
 
 ```powershell
-# Android APK (arm64-v8a + x86_64)
-cd android\OpenStudioMobile
-$ndk = "D:\Android\sdk\ndk\28.2.13676358\toolchains\llvm\prebuilt\windows-x86_64\bin"
-$env:CC_aarch64_linux_android = "$ndk\aarch64-linux-android24-clang.cmd"; $env:AR_aarch64_linux_android = "$ndk\llvm-ar.exe"
-cargo build --release --lib --target aarch64-linux-android
-$env:CC_x86_64_linux_android = "$ndk\x86_64-linux-android24-clang.cmd"; $env:AR_x86_64_linux_android = "$ndk\llvm-ar.exe"
-cargo build --release --lib --target x86_64-linux-android
-cd ..
-python build_apk.py         # -> ..\dist\android\OpenStudio-<version>.apk
+# NDK toolchain (set for each target)
+$ndk = "$env:ANDROID_HOME\ndk\28.2.13676358\toolchains\llvm\prebuilt\windows-x86_64\bin"
+$targets = @(
+  @{ t = "x86_64-linux-android";    cc = "x86_64-linux-android24-clang.cmd" },
+  @{ t = "aarch64-linux-android";   cc = "aarch64-linux-android24-clang.cmd" },
+  @{ t = "armv7-linux-androideabi"; cc = "armv7a-linux-androideabi24-clang.cmd" }
+)
+foreach ($x in $targets) {
+  $u = $x.t.ToUpper().Replace("-", "_")
+  $env:CC_$($x.t.Replace("-", "_").Replace(".", "_")) = "$ndk\$($x.cc)"
+  $env:AR_$($x.t.Replace("-", "_").Replace(".", "_")) = "$ndk\llvm-ar.exe"
+  Set-Item "Env:CARGO_TARGET_${u}_LINKER" "$ndk\$($x.cc)"
+  cargo build --release --lib --target $x.t --manifest-path android\OpenStudioMobile\Cargo.toml
+}
+
+# package: universal + arm64-v8a + armeabi-v7a
+python android\build_apk.py
+# or one variant:  python android\build_apk.py --only arm64-v8a
 ```
 
-How everything is laid out at runtime (Windows): the app resolves **everything relative to `OpenStudio.exe`**, so the same binary runs from the installed location `%LOCALAPPDATA%\Programs\OpenStudio` or from a dev folder:
+Version numbers live in one place for Android: `android/OpenStudioMobile/android/AndroidManifest.xml` (`versionCode`, `versionName`). `build_apk.py` reads them automatically. Outputs go to `dist/android/`.
 
-```
-OpenStudio\
-  OpenStudio.exe             sana_sprint_server.py        uninstall.exe
-  runtimes\ComfyUI_windows_portable\   ComfyUI + Python + PyTorch (downloaded in-app)
-  models\                              the four models (ComfyUI layout + sana-sprint-0.6b)
-  data\                                settings.cfg, prompt_history.jsonl, conversations\, workspaces\, logs
-```
+### Continuous delivery
 
-Generated images always go to `%USERPROFILE%\Pictures\Library`.
+`.github/workflows/release.yml` builds **all four release artifacts** on push of a `v*` tag (or manually via *Run workflow*) and attaches them to the GitHub Release:
 
-## 📱 Phone ⇄ PC protocol (LAN only)
+1. `OpenStudio-Setup-<ver>-win-x64.exe` (windows-latest)
+2. `OpenStudio-<ver>-universal.apk` (ubuntu-latest: arm64-v8a + armeabi-v7a + x86_64)
+3. `OpenStudio-<ver>-arm64-v8a.apk` (ARM64 only)
+4. `OpenStudio-<ver>-armeabi-v7a.apk` (ARMv7 only)
 
-- UDP `45678`: `OPENSTUDIO_DISCOVER` → `{service:"openstudio", name, port, busy, version}`
-- `GET  /api/ping?code=…` → `{ok, busy, comfy_up, sana_ready, stopped, runtime, models:[…installed only…], sizes}`
-- `POST /api/generate {code, prompt, model, size}` → `{job}` · `409` busy · `503` runtime/model missing or servers stopped
-- `GET  /api/job?id=…&code=…` → live stage, progress, ETA, steps · `GET /api/image?id=…&code=…` → PNG · `POST /api/stop`
+Sign the APKs with the same key as previous releases by adding the base64 of `android/debug.keystore` as the repository secret `ANDROID_KEYSTORE_B64` (if missing, CI generates a throwaway debug key).
 
-## 📄 License
+---
 
-[**OpenStudio License 1.0 — Free Use with Credit**](LICENSE): use, modify, redistribute and sell it freely (personal or commercial, open or closed source). The only condition: **credit the original author “mdc385 (Xoventic)”** (a link to this repo is appreciated). Bundled/downloaded third‑party pieces (ComfyUI, ComfyUI‑GGUF, Python/PyTorch/diffusers, 7‑Zip, fonts/icons, the AI models) keep their own licenses.
+## Changelog
 
-## 👤 Author
+| Version | Highlights |
+|---|---|
+| **v1.8.0** | Rebrand to **mdc385 / Xoventic**, custom license, security & privacy audit, clean repository, CI release workflow with **4 artifacts** (Windows Setup, universal / arm64-v8a / armeabi-v7a APKs), premium documentation & banner |
+| v1.7.0 | Android **in-app update installer** (APK download + system installer, permission flow, GitHub redirect fallback), keyboard/IME hardening (tap-outside closes keyboard, IME-hidden sync), overlay click-through fixes, redesigned draggable Settings/About without X, cleaner About, compact toasts, new Searching-for-PC card |
+| v1.6.0 | **AI Studio**: uncensored Prompt Director + Vision researcher/judge, character research & vision design sheets, Best-of-3 judge, follow-up img2img edits with job records, custom negatives, LoRA registry + auto-pick |
+| v1.5.0 | Android prompt editor rewrite: caret tap, drag / double-tap / long-press selection, Cut/Copy/Paste/Select all/Clear pills, × Clear, generation-tagged IME sync |
+| v1.4.0 | NoobAI‑XL v1.1 model (Danbooru + e621 tags), 4-model manager / library / fit UI |
+| v1.3.0 | Runtimes & Models redesign with PC fit check, Library filters/search/sort, Recycle Bin delete, created date |
+| v1.2.0 | Android 3‑dot chat menu (rename/delete), saved conversations, Back button handling, stale-job guards |
+| v1.1.0 | Android home-screen widgets, voice→text dictation, Android 7.0+ support |
+| v1.0.1 | Android performance pass (O(n) wrapping, cached bubbles, async suggestions, panic isolation) |
+| v1.0.0 | First release: Windows app + installer, Android remote, runtime/model manager, updates |
 
-**mdc385 (Xoventic)** — creator, designer and developer of OpenStudio · [@mdc385](https://github.com/mdc385)
+---
+
+## License & Ownership
+
+**Open Studio License 1.1 — © 2026 mdc385 (Xoventic).** See [LICENSE](LICENSE).
+
+- ✅ You may view, run and modify the source for **personal, non-commercial use**.
+- ❌ You may **not sell**, commercially exploit, redistribute or publish the source or derivative works without written permission.
+- ❌ You may not use the project in unauthorized products/services or misrepresent its origin.
+- ℹ️ All original code, design, documentation and branding remain the property of **mdc385 (Xoventic)**.
+- ℹ️ Third-party components (crates, fonts, icons, tools, models, runtimes) remain under their own licenses and are not claimed as ours — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+---
+
+## Credits & Acknowledgements
+
+- **Created, designed & developed by [mdc385](https://github.com/mdc385) — Xoventic.**
+- Built with [egui / eframe](https://github.com/emilk/egui), [wgpu](https://wgpu.rs), [ComfyUI](https://github.com/comfyanonymous/ComfyUI), [llama.cpp](https://github.com/ggml-org/llama.cpp), [PyTorch](https://pytorch.org), [diffusers](https://github.com/huggingface/diffusers).
+- Fonts: IBM Plex Sans Arabic, Inter, JetBrains Mono (SIL OFL 1.1). Icons: Lucide (ISC).
+- Model authors & publishers: Z‑Image‑Turbo, Illustrious XL, Sana‑Sprint, NoobAI‑XL, and the Huihui Qwen abliterated assistant models — all downloaded from their original publishers under their own licenses.
+
+<p align="center"><sub>OpenStudio · made by mdc385 · Xoventic</sub></p>
+
+---
+
+<h2 id="-العربية" align="right">🇸🇦 العربية</h2>
+
+<div dir="rtl">
+
+**OpenStudio** هو استوديو صور محلي كامل بالذكاء الاصطناعي: تطبيق سطح مكتب لويندوز مع تطبيق أندرويد للتحكم عن بُعد عبر الواي فاي. الصور تُنشأ على حاسوبك الخاص فقط — دون سحابة ودون حسابات، وبكود **Rust 100%** على الطرفين.
+
+### المميزات
+
+- **تطبيق ويندوز**: واجهة بلا إطار، تبويبات، لوحة أوامر (`Ctrl+K`)، وضع داكن/فاتح، ولغة عربية كاملة مع خط IBM Plex Sans Arabic.
+- **مدير البرامج والنماذج**: تثبيت ComfyUI بضغطة، تنزيل النماذج الأربعة (Z‑Image‑Turbo 6B · Illustrious XL v17 · Sana‑Sprint 0.6B · NoobAI‑XL v1.1) مع استكمال التنزيل، وفحص توافق جهازك (كرت الشاشة، الذاكرة، القرص).
+- **المكتبة المحلية** في `Pictures\Library`: معرض صور مع فلاتر وبحث وترتيب وعارض كامل وحذف إلى سلة المحذوفات وقفل المحتوى غير المناسب.
+- **استوديو AI (اختياري)**: مساعد داخلي غير خاضع للرقابة (لا يدردش معك أبدًا):
+  - **مدير الأوامر** يحوّل طلباتك بالعربية أو الإنجليزية (بما فيها المحتوى الصريح) إلى وسوم Danbooru دقيقة لنماذج NoobAI / Illustrious.
+  - **باحث ورؤية**: يدرس صور الشخصيات الحقيقية ويكتب بطاقة تصميمها، ثم **يختار الأفضل من 3 نتائج**.
+  - **بحث عن الشخصيات** تلقائيًا (Danbooru + ويكيبيديا + عيّنات صور) مع حفظ النتائج محليًا.
+  - **تعديل الصورة السابقة**: «اجعل شعرها أحمر»، «اخلع السترة»، «نفس الشخصية على الشاطئ» — بنفس البذرة (seed) و img2img.
+  - **دعم LoRA**: ضع ملفات `.safetensors` في `models\loras` أو استوردها من الاستوديو.
+- **تطبيق أندرويد**: يتصل بحاسوبك تلقائيًا على نفس شبكة الواي فاي، ويعرض النماذج المثبّتة على الحاسوب فقط.
+  - لوحة مفاتيح الجهاز مع محرر نصوص حقيقي (تحديد، **قص · نسخ · لصق · تحديد الكل · مسح**، زر × للمسح).
+  - أغلق لوحة المفاتيح بالضغط خارج مربع الكتابة.
+  - **تحديث داخل التطبيق (1.7+)**: يكتشف الإصدار الجديد، ينزّل ملف APK مع شريط تقدّم، ويفتح مثبّت النظام مباشرة.
+  - محادثات محفوظة، مكتبة على الهاتف، حفظ ومشاركة، أدوات ويدجت للشاشة الرئيسية (سريعة 4×2 وأخيرة 3×2)، إدخال صوتي، وقفل NSFW.
+  - يعمل من **أندرويد 7.0+** بصيغ: `universal` · `arm64-v8a` · `armeabi-v7a`.
+
+### التحميل والتثبيت
+
+من **[صفحة الإصدارات](https://github.com/mdc385/OpenStudio/releases/latest)** — كل إصدار يحتوي **4 ملفات** فقط:
+
+| # | الملف | النظام |
+|---|---|---|
+| 1 | `OpenStudio-Setup-1.8.0-win-x64.exe` | ويندوز 10/11 x64 — مثبّت عادي بدون صلاحيات مدير |
+| 2 | `OpenStudio-1.8.0-universal.apk` | أندرويد 7.0+ — يحتوي arm64-v8a + armeabi-v7a + x86_64 |
+| 3 | `OpenStudio-1.8.0-arm64-v8a.apk` | أندرويد 7.0+ — الهواتف الحديثة (64 بت) |
+| 4 | `OpenStudio-1.8.0-armeabi-v7a.apk` | أندرويد 7.0+ — الأجهزة القديمة (32 بت) |
+
+**الخطوات:**
+1. الحاسوب: شغّل المثبّت ← اقبل الترخيص ← افتح **البرامج والنماذج** ← ثبّت البرنامج ↔ نزّل نموذجًا.
+2. الهاتف: ثبّت ملف APK المناسب ← افتح التطبيق ليجد الحاسوب تلقائيًا (أو أدخل عنوان IP من الإعدادات).
+3. اكتب وصفًا واضغط إرسال — ستُنشأ الصورة على حاسوبك وتظهر على الهاتف وتُحفظ في المكتبتين.
+4. التحديثات: ويندوز من **البرامج والنماذج ← تحديث**، وأندرويد من **الإعدادات ← تحديث البرنامج**.
+
+### الترخيص والملكية
+
+**ترخيص Open Studio الإصدار 1.1 — © 2026 mdc385 (Xoventic).** راجع ملف [LICENSE](LICENSE):
+
+- ✅ يُسمح بعرض الكود وتشغيله وتعديله للاستخدام الشخصي **غير التجاري** فقط.
+- ❌ يُمنع بيع الكود أو استغلاله تجاريًا أو إعادة توزيعه أو نشره دون إذن كتابي.
+- ❌ يُمنع استخدامه في منتجات أو خدمات غير مصرّح بها أو نسبته إلى غير صاحبه.
+- ℹ️ جميع الحقوق الأصلية للكود والتصميم والتوثيق والهوية البصرية تعود حصريًا إلى **mdc385 (Xoventic)**.
+- ℹ️ المكونات الخارجية (المكتبات، الخطوط، الأيقونات، النماذج، البرامج) تبقى تحت تراخيصها الخاصة — راجع [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### تنبيه
+
+النماذج وبرنامج ComfyUI **غير مضمّنة** في التطبيق؛ يحمّلها المستخدم من مصادرها الأصلية من داخل التطبيق وتخضع لتراخيص أصحابها.
+
+<p align="center"><sub>صنع بواسطة <b>mdc385</b> · <b>Xoventic</b></sub></p>
+
+</div>

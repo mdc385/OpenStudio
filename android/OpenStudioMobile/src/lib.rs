@@ -71,7 +71,7 @@ include!("prompt_algo.rs");
 const PASSCODE: &str = "385i22722939";
 const DEFAULT_PORT: u16 = 8765;
 const DISCOVERY_PORT: u16 = 45678;
-const APP_VERSION: &str = "1.7.0";
+const APP_VERSION: &str = "1.8.0";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 const DEVELOPER: &str = "Xoventic";
 
@@ -1489,7 +1489,7 @@ fn spawn_update_check(tx: Sender<Ev>, ctx: egui::Context) {
                     if !ver.is_empty() && ver.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
                         version = Some(ver.clone());
                         page_url = format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}");
-                        apk_url = Some(format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/OpenStudio-{ver}.apk"));
+                        apk_url = Some(format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/OpenStudio-{ver}-universal.apk"));
                     }
                 }
             }

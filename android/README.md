@@ -1,4 +1,4 @@
-# OpenStudio Mobile for Android — v1.7.0 (100% Rust + tiny JNI bridge)
+# OpenStudio Mobile for Android — v1.8.0 (100% Rust + tiny JNI bridge)
 
 Android client for the **OpenStudio PC** desktop app. Images are generated on the PC's local models
 over Wi‑Fi (LAN only); the phone is the remote front-end and keeps a local library of everything you
@@ -6,10 +6,13 @@ create. Created by **mdc385 (Xoventic)**.
 
 ## Files
 - `OpenStudioMobile/` — Rust crate (`libopenstudio_mobile.so`): app in `src/lib.rs`, Android JNI bridge in
-  `src/abridge_android.rs` + `android/java/com/openstudio/mobile/Bridge.java`, `MainActivity.java` (NativeActivity subclass: routes Back to Rust), `KeepAliveService.java`, widgets (`Widgets.java`, `QuickWidgetProvider.java`, `RecentWidgetProvider.java`, `WidgetActionActivity.java`)
-- `build_apk.py` — compiles Bridge.java with javac + d8 (`classes.dex`), links resources with aapt2,
-  packages both ABIs (arm64-v8a + x86_64), aligns and signs with apksigner
-  → `..\dist\android\OpenStudio-1.7.0.apk` (versionCode 15)
+  `src/abridge_android.rs` + `android/java/com/openstudio/mobile/Bridge.java`, `MainActivity.java` (NativeActivity subclass: routes Back to Rust), `ApkProvider.java` (secure read-only provider for the in-app update installer), `KeepAliveService.java`, widgets (`Widgets.java`, `QuickWidgetProvider.java`, `RecentWidgetProvider.java`, `WidgetActionActivity.java`)
+- `build_apk.py` — compiles the Java layer with javac + d8 (`classes.dex`), links resources with aapt2, and packages three variants into `dist/android/` (versionCode/versionName are read from `AndroidManifest.xml`):
+  - `OpenStudio-1.8.0-universal.apk` (arm64-v8a + armeabi-v7a + x86_64)
+  - `OpenStudio-1.8.0-arm64-v8a.apk`
+  - `OpenStudio-1.8.0-armeabi-v7a.apk`
+  Environment: `ANDROID_HOME` (SDK), `JAVA_HOME` (JDK 17), optional `OPENSTUDIO_KEYSTORE`.
+
 - `debug.keystore` — local debug signing key (created automatically by `build_apk.py` if missing)
 
 ## Requirements
@@ -47,7 +50,7 @@ Two widgets (long-press the home screen → *Widgets* → *OpenStudio*):
   back to UDP discovery (`255.255.255.255`, the subnet broadcast `x.y.z.255`, emulator loopback and a
   unicast probe to the saved IP). Three missed pings are tolerated; manual IP, *Find PC again* and
   *Forget this PC* live in Settings.
-- **In-app update installer (1.7.0)** — the GitHub release check runs automatically (with a redirect fallback when the API is rate-limited). When a newer version exists a prominent card in Settings shows **Download & install**: the APK is downloaded into the app's private folder with a live progress bar and the system package installer is opened directly (no browser; needs *Install unknown apps* once, which the app takes you to). When up to date, the card simply shows a green *You're up to date* state.
+- **In-app update installer (1.7.0+)** — the GitHub release check runs automatically (with a redirect fallback when the API is rate-limited). When a newer version exists a prominent card in Settings shows **Download & install**: the APK is downloaded into the app's private folder with a live progress bar and the system package installer is opened directly (no browser; needs *Install unknown apps* once, which the app takes you to). When up to date, the card simply shows a green *You're up to date* state.
 - **Keyboard & overlays** — tap outside the prompt to dismiss the keyboard; IME edits always resync with the native field; taps on sheets, pickers, menus or the viewer can never reach the prompt underneath.
 - **Settings / About sheets** — draggable top handle, no close button (drag down or tap outside), redesigned cards for connection, appearance, updates and about.
 - **Follow-up edits** — every image remembers its PC job id; your next message in the same chat is sent with `base` = that job, so asking *“make her hair red”* or *“remove the dress”* edits the previous picture on the PC (same seed, img2img) instead of starting from scratch. Works with the PC's Prompt Director when installed, and with built-in tag rules otherwise.
@@ -116,7 +119,7 @@ Two widgets (long-press the home screen → *Widgets* → *OpenStudio*):
 
 ## Install
 1. Keep **OpenStudio on the PC** open (LAN server on port `8765`, discovery UDP `45678`).
-2. Install `OpenStudio-1.7.0.apk` (`adb install -r …`).
+2. Install the APK matching your phone (`OpenStudio-1.8.0-arm64-v8a.apk` for modern phones, `-armeabi-v7a` for 32-bit devices, `-universal` for everything).
 3. Phone and PC on the same Wi‑Fi. Open the app — it finds the PC and connects automatically.
 4. Models shown on the phone are exactly the models installed on the PC (PC → **Runtimes & Models**).
 
@@ -128,19 +131,28 @@ Two widgets (long-press the home screen → *Widgets* → *OpenStudio*):
 
 ## Rebuild
 ```powershell
-cd android\OpenStudioMobile
-$ndk = "D:\Android\sdk\ndk\28.2.13676358\toolchains\llvm\prebuilt\windows-x86_64\bin"
-$env:CC_aarch64_linux_android = "$ndk\aarch64-linux-android24-clang.cmd"
-$env:AR_aarch64_linux_android = "$ndk\llvm-ar.exe"
-cargo build --release --lib --target aarch64-linux-android
-$env:CC_x86_64_linux_android = "$ndk\x86_64-linux-android24-clang.cmd"
-$env:AR_x86_64_linux_android = "$ndk\llvm-ar.exe"
-cargo build --release --lib --target x86_64-linux-android
-cd ..
-python build_apk.py
+# Prerequisites: Rust + rustup targets aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+# ANDROID_HOME = Android SDK (platforms;android-35, build-tools;37.0.0, ndk;28.2.13676358)
+# JAVA_HOME   = JDK 17
+$ndk = "$env:ANDROID_HOME\ndk\28.2.13676358\toolchains\llvm\prebuilt\windows-x86_64\bin"
+$targets = @(
+  @{ t = "aarch64-linux-android";   cc = "aarch64-linux-android24-clang.cmd" },
+  @{ t = "armv7-linux-androideabi"; cc = "armv7a-linux-androideabi24-clang.cmd" },
+  @{ t = "x86_64-linux-android";    cc = "x86_64-linux-android24-clang.cmd" }
+)
+foreach ($x in $targets) {
+  $u = $x.t.ToUpper().Replace("-", "_")
+  $v = $x.t.Replace("-", "_")
+  Set-Item "Env:CC_$v" "$ndk\$($x.cc)"
+  Set-Item "Env:AR_$v" "$ndk\llvm-ar.exe"
+  Set-Item "Env:CARGO_TARGET_${u}_LINKER" "$ndk\$($x.cc)"
+  cargo build --release --lib --target $x.t --manifest-path android\OpenStudioMobile\Cargo.toml
+}
+cd android
+python build_apk.py                 # universal + arm64-v8a + armeabi-v7a
+python build_apk.py --only arm64-v8a
 ```
-Version lives in `OpenStudioMobile/src/lib.rs` (`APP_VERSION`) and `build_apk.py` (`VERSION`,
-`VERSION_CODE`). The release check compares the GitHub release tag (`vX.Y.Z`) with `APP_VERSION`.
+Version sources: `android/AndroidManifest.xml` (`versionCode`, `versionName` read by `build_apk.py`) and `src/lib.rs` (`APP_VERSION`). The release check compares the GitHub release tag (`vX.Y.Z`) with `APP_VERSION`.
 
 ## License
-[OpenStudio License 1.0 — Free Use with Credit](../LICENSE). © 2026 mdc385 (Xoventic).
+[Open Studio License 1.1](../LICENSE) — © 2026 mdc385 (Xoventic). Personal non-commercial use only; no selling or redistribution. Third-party components retain their own licenses (see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)).
