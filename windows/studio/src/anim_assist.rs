@@ -531,9 +531,15 @@ fn start_animation_job(input: &str, start_image: Option<String>, dur: u32, size_
             Ok(raw) => {
                 let _ = std::fs::create_dir_all(anim_clips_dir());
                 let ts = now_millis();
-                let ext = PathBuf::from(&raw).extension().and_then(|e| e.to_str()).unwrap_or("webm").to_string();
+                // ComfyUI saves a VP9 .webm; transcode it to a universal H.264 .mp4 (fall back to webm if it fails)
+                let raw_path = PathBuf::from(&raw);
+                let src_path = anim_transcode_mp4(&raw_path).unwrap_or_else(|| raw_path.clone());
+                let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_string();
                 let dest = anim_clips_dir().join(format!("clip_{ts}.{ext}"));
-                let saved = std::fs::copy(&raw, &dest).map(|_| dest.clone()).or_else(|_| std::fs::rename(&raw, &dest).map(|_| dest.clone()));
+                let saved = std::fs::copy(&src_path, &dest).map(|_| dest.clone()).or_else(|_| std::fs::rename(&src_path, &dest).map(|_| dest.clone()));
+                if src_path != raw_path {
+                    let _ = std::fs::remove_file(&raw_path);
+                }
                 match saved {
                     Ok(path) => {
                         let rec = json!({
@@ -594,6 +600,44 @@ fn start_animation_job(input: &str, start_image: Option<String>, dur: u32, size_
         ctx2.request_repaint();
     });
     Ok(())
+}
+
+/// Convert the clip ComfyUI produced (VP9 WebM) into a universal H.264 MP4 using the runtime's
+/// bundled Python + PyAV (libx264) — every player / phone / Windows opens MP4.
+fn anim_transcode_mp4(src: &std::path::Path) -> Option<PathBuf> {
+    let py = python_exe();
+    if !py.is_file() {
+        return None;
+    }
+    let dst = src.with_extension("mp4");
+    let code = r#"import av, sys
+src, dst = sys.argv[1], sys.argv[2]
+inp = av.open(src); vs = inp.streams.video[0]
+out = av.open(dst, "w")
+st = out.add_stream("libx264", rate=vs.average_rate or 24)
+st.width = vs.width; st.height = vs.height; st.pix_fmt = "yuv420p"; st.options = {"crf": "20", "preset": "medium"}
+for frame in inp.decode(vs):
+    frame = frame.reformat(width=st.width, height=st.height, format="yuv420p")
+    for p in st.encode(frame): out.mux(p)
+for p in st.encode(): out.mux(p)
+out.close(); inp.close()"#;
+    let ok = Command::new(&py)
+        .args(["-c", code])
+        .arg(src)
+        .arg(&dst)
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok && dst.is_file() && std::fs::metadata(&dst).map(|m| m.len() > 1000).unwrap_or(false) {
+        Some(dst)
+    } else {
+        let _ = std::fs::remove_file(&dst);
+        None
+    }
 }
 
 // ------------------------------------------------------------------ start-picture import / clips list
@@ -953,7 +997,7 @@ fn draw_anim_view(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Acti
                             ui.label(mono(T(&format!("{}  ·  {}", tr("last result", "آخر نتيجة"), truncate_chars(&jb.note, 70))), 10.5, c_green()));
                         }
                         ui.add_space(2.0);
-                        ui.label(mono(T(tr("Tip: use English prompts and describe the MOTION (who moves, how, and camera motion). Fast = 20 steps, Normal = 30, High = 40; fewer steps give noise, and picture→video needs 3–5 s + 30+ steps for visible movement. Clips save as .webm in Pictures\\Library\\animations (2–6 min per 2 s clip on this GPU).", "ملاحظة: اكتب الأمر بالإنجليزية وصفًا للحركة (مين بيتحرك وإزاي وحركة الكاميرا). سريع = 20 خطوة، عادي = 30، جودة عالية = 40؛ خطوات أقل بتطلع ضجيج، والصورة ← فيديو محتاجة 3–5 ث + 30 خطوة عشان الحركة تبان. تُحفظ المقاطع .webm في Pictures\\Library\\animations (2–6 دقائق لكل 2 ث على الكارت ده).")), 9.5, c_dim()));
+                        ui.label(mono(T(tr("Tip: use English prompts and describe the MOTION (who moves, how, and camera motion). Fast = 20 steps, Normal = 30, High = 40; fewer steps give noise, and picture→video needs 3–5 s + 30+ steps for visible movement. Clips save as .mp4 in Pictures\\Library\\animations (2–6 min per 2 s clip on this GPU).", "ملاحظة: اكتب الأمر بالإنجليزية وصفًا للحركة (مين بيتحرك وإزاي وحركة الكاميرا). سريع = 20 خطوة، عادي = 30، جودة عالية = 40؛ خطوات أقل بتطلع ضجيج، والصورة ← فيديو محتاجة 3–5 ث + 30 خطوة عشان الحركة تبان. تُحفظ المقاطع .mp4 في Pictures\\Library\\animations (2–6 دقائق لكل 2 ث على الكارت ده).")), 9.5, c_dim()));
                     });
                     ui.add_space(12.0);
 
