@@ -24,11 +24,13 @@ include!("prompt_algo.rs");
 include!("ai_assist.rs");
 // Animation studio (Wan 2.2 Anime NSFW 5B): model files, job runner, clips and UI
 include!("anim_assist.rs");
+// Colisiumos: curated NSFW character collections (Android 18, Chun-Li)
+include!("col_assist.rs");
 
 // ------------------------------------------------------------------ constants
 const COMFY_URL: &str = "http://127.0.0.1:8188";
 /// Version shown in the UI, sent to the phone and compared with the latest GitHub release.
-const APP_VERSION: &str = "1.9.2";
+const APP_VERSION: &str = "1.9.3";
 const APP_AUTHOR: &str = "themdc (mdc385 · Xoventic)";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 
@@ -1217,6 +1219,12 @@ enum Action {
     AnimShowClip(String),
     AnimDeleteClip(String),
     AnimOpenFolder,
+    // Colisiumos — NSFW character collections
+    OpenCol,
+    ColStart,
+    ColOpen(String),
+    ColDelete(String),
+    ColOpenFolder,
     // LoRA popover (download + inject)
     LoraClose,
     LoraSetEnabled(String, bool),
@@ -1279,6 +1287,11 @@ struct StudioApp {
     anim_input_tex: Option<(String, egui::TextureHandle)>,
     anim_dur: u32,
     anim_size_idx: u8,
+    /// Colisiumos section: curated NSFW character collections.
+    col_open: bool,
+    col_char: usize,
+    col_count: u32,
+    col_tex: HashMap<PathBuf, egui::TextureHandle>,
     input: String,
 
     workspaces: Vec<Workspace>,
@@ -1402,6 +1415,10 @@ impl StudioApp {
             anim_input_tex: None,
             anim_dur: 4,
             anim_size_idx: 0,
+            col_open: false,
+            col_char: 0,
+            col_count: 6,
+            col_tex: HashMap::new(),
             input: String::new(),
             workspaces: Vec::new(),
             active_ws: 0,
@@ -2718,6 +2735,39 @@ fn draw_sidebar(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
         }
         ui.add_space(2.0);
     }
+    // Colisiumos nav row (NSFW character collections)
+    {
+        let bw = w - 20.0;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(bw, 32.0), egui::Sense::click());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let active = app.col_open;
+        let hv = anim_bool(ui.ctx(), ui.id().with("colnav"), resp.hovered() || active, 0.12);
+        let p = ui.painter();
+        if active {
+            p.rect_filled(rect, CornerRadius::same(9), c_card_hi());
+            let bx = if rtl { rect.right() - 3.0 } else { rect.left() + 1.0 };
+            p.rect_filled(Rect::from_min_size(egui::pos2(bx, rect.top() + 7.0), Vec2::new(2.5, rect.height() - 14.0)), CornerRadius::same(2), c_accent());
+        } else if hv > 0.01 {
+            p.rect_filled(rect, CornerRadius::same(9), c_card_hi().gamma_multiply(hv * 0.7));
+        }
+        let col = lerp_color(c_muted(), c_text(), if active { 1.0 } else { hv });
+        let icol = if active { c_accent() } else { col };
+        let label = T(tr("Colisiumos", "كوليسيوموس"));
+        let run_dot = col_running();
+        if rtl {
+            paint_icon(p, egui::pos2(rect.right() - 20.0, rect.center().y), IC_SPARKLES, 14.0, icol);
+            p.text(egui::pos2(rect.right() - 36.0, rect.center().y), Align2::RIGHT_CENTER, label, FontId::new(12.5, FontFamily::Monospace), col);
+            if run_dot { p.circle_filled(egui::pos2(rect.left() + 14.0, rect.center().y), 3.2, c_amber()); }
+        } else {
+            paint_icon(p, egui::pos2(rect.left() + 20.0, rect.center().y), IC_SPARKLES, 14.0, icol);
+            p.text(egui::pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::new(12.5, FontFamily::Monospace), col);
+            if run_dot { p.circle_filled(egui::pos2(rect.right() - 14.0, rect.center().y), 3.2, c_amber()); }
+        }
+        if resp.clicked() {
+            actions.push(Action::OpenCol);
+        }
+        ui.add_space(2.0);
+    }
     // Chats header
     ui.add_space(10.0);
     if rtl {
@@ -2734,7 +2784,7 @@ fn draw_sidebar(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
     }
     ui.add_space(4.0);
     // saved conversations only (newest first) — click to reopen and continue, "⋯" for rename / delete
-    let active_sid = if app.library_open || app.anim_open { None } else { app.active_sid() };
+    let active_sid = if app.library_open || app.anim_open || app.col_open { None } else { app.active_sid() };
     let mut sids: Vec<usize> = app.sessions.values().filter(|s| s.saved).map(|s| s.id).collect();
     sids.sort_by(|a, b| {
         let ua = app.sessions.get(a).map(|s| s.updated).unwrap_or(0);
@@ -4469,12 +4519,12 @@ impl eframe::App for StudioApp {
         self.poll_library(ctx);
         let has_pending = self.busy;
         let remote_busy = gen_busy_any() && !self.busy;
-        let anim_busy = anim_running() || anim_any_download();
-        if has_pending || remote_busy || anim_busy || self.gpu_open || self.lora_open || self.anim_open || self.menu != 0 || self.palette_open || self.settings_open || self.ws_dialog_open || self.sidebar_open || self.library_open || self.lib_viewer.is_some() || self.share_open || self.pin_open || self.power_open || self.mgr_open {
+        let anim_busy = anim_running() || anim_any_download() || col_running();
+        if has_pending || remote_busy || anim_busy || self.gpu_open || self.lora_open || self.anim_open || self.col_open || self.menu != 0 || self.palette_open || self.settings_open || self.ws_dialog_open || self.sidebar_open || self.library_open || self.lib_viewer.is_some() || self.share_open || self.pin_open || self.power_open || self.mgr_open {
             ctx.request_repaint_after(Duration::from_millis(if has_pending || remote_busy || anim_busy { 60 } else { 120 }));
         }
         // downloads / update check: keep the progress bars alive
-        if mgr_any_active() || ai_installing() || anim_any_download() || anim_running() || self.ai_open {
+        if mgr_any_active() || ai_installing() || anim_any_download() || anim_running() || col_running() || self.ai_open {
             ctx.request_repaint_after(Duration::from_millis(140));
         }
         // keyboard shortcuts
@@ -4569,7 +4619,7 @@ impl eframe::App for StudioApp {
         }
 
         // ---- composer (bottom) ----
-        if !self.library_open && !self.anim_open {
+        if !self.library_open && !self.anim_open && !self.col_open {
         egui::Panel::bottom("composer_panel")
             .frame(egui::Frame::default().fill(c_bg()).inner_margin(Margin { left: 0, right: 0, top: 10, bottom: 12 }))
             .show(root_ui, |ui| {
@@ -4620,6 +4670,10 @@ impl eframe::App for StudioApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::default().fill(c_bg()).inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 0 }))
             .show(root_ui, |ui| {
+                if self.col_open {
+                    draw_col_view(self, ui, &mut actions, ctx);
+                    return;
+                }
                 if self.anim_open {
                     draw_anim_view(self, ui, &mut actions, ctx);
                     return;
@@ -4735,6 +4789,15 @@ impl eframe::App for StudioApp {
                                 self.toast(ms("animation stopped", "تم إيقاف الأنيميشن"));
                             }
                             VramOwnerKind::Image(m) => {
+                                if col_running() {
+                                    GEN_CANCEL.store(true, Ordering::SeqCst);
+                                    thread::spawn(|| {
+                                        let _ = ureq::post(&format!("{COMFY_URL}/interrupt")).call();
+                                    });
+                                    log_model_event(ms("collection stopped", "تم إيقاف المجموعة"));
+                                    self.toast(ms("collection stopped", "تم إيقاف المجموعة"));
+                                    continue;
+                                }
                                 // phone / remote job: cancel every unfinished phone job and interrupt the GPU work
                                 let mut any = false;
                                 if let Ok(all) = jobs().lock() {
@@ -4831,11 +4894,13 @@ impl eframe::App for StudioApp {
                 Action::NewSession => {
                     self.library_open = false;
                     self.anim_open = false;
+                    self.col_open = false;
                     self.new_session(true);
                 }
                 Action::SelectTab(pos) => {
                     self.library_open = false;
                     self.anim_open = false;
+                    self.col_open = false;
                     if pos < self.tabs.len() {
                         self.active_tab = pos;
                     }
@@ -4844,6 +4909,7 @@ impl eframe::App for StudioApp {
                 Action::OpenSessionTab(sid) => {
                     self.library_open = false;
                     self.anim_open = false;
+                    self.col_open = false;
                     if let Some(pos) = self.tabs.iter().position(|t| *t == sid) {
                         self.active_tab = pos;
                     } else {
@@ -4943,9 +5009,35 @@ impl eframe::App for StudioApp {
                 Action::OpenFolder(path) => {
                     let _ = Command::new("explorer.exe").arg(format!("/select,{}", path)).spawn();
                 }
+                Action::OpenCol => {
+                    self.col_open = true;
+                    self.anim_open = false;
+                    self.library_open = false;
+                    self.lib_viewer = None;
+                    self.menu = 0;
+                    self.gpu_open = false;
+                    self.lora_open = false;
+                    ctx.request_repaint();
+                }
+                Action::ColStart => match col_start(self.col_char, self.col_count, ctx) {
+                    Ok(()) => {}
+                    Err(e) => self.toast(e),
+                },
+                Action::ColOpen(p) => open_path_default(&p),
+                Action::ColDelete(p) => {
+                    let _ = std::fs::remove_file(&p);
+                    self.col_tex.remove(&PathBuf::from(&p));
+                }
+                Action::ColOpenFolder => {
+                    let idx = self.col_char.min(COL_CHARS.len() - 1);
+                    let d = col_dir(COL_CHARS[idx].slug);
+                    let _ = std::fs::create_dir_all(&d);
+                    let _ = Command::new("explorer.exe").arg(&d).spawn();
+                }
                 Action::OpenAnim => {
                     self.anim_open = true;
                     self.library_open = false;
+                    self.col_open = false;
                     self.lib_viewer = None;
                     self.menu = 0;
                     self.gpu_open = false;
@@ -5008,6 +5100,7 @@ impl eframe::App for StudioApp {
                 }
                 Action::OpenLibrary => {
                     self.anim_open = false;
+                    self.col_open = false;
                     self.library_open = true;
                     self.lib_viewer = None;
                     self.lib_filter_model = 0;
