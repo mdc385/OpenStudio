@@ -230,6 +230,18 @@ fn col_import(char_idx: usize, count: u32, ctx: &egui::Context) -> Result<(), St
             Err(ureq::Error::Status(code, _)) => err = Some(format!("the gallery refused the request (HTTP {code}) — try again later")),
             Err(e) => err = Some(format!("internet request failed: {e}")),
         }
+        // highest quality first: full-resolution illustrations only (skip comics/manga/low-res/animated), sorted by score
+        posts.retain(|p| {
+            let tags = p.get("tag_string").and_then(|x| x.as_str()).unwrap_or("");
+            let w = p.get("image_width").and_then(|x| x.as_u64()).unwrap_or(0);
+            let sz = p.get("file_size").and_then(|x| x.as_u64()).unwrap_or(0);
+            let ext = p.get("file_ext").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+            matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp")
+                && w >= 1000
+                && sz >= 250_000
+                && !tags.split_whitespace().any(|t| matches!(t, "animated" | "comic" | "manga" | "monochrome" | "greyscale" | "sketch" | "chibi" | "lowres"))
+        });
+        posts.sort_by_key(|p| std::cmp::Reverse(p.get("score").and_then(|x| x.as_i64()).unwrap_or(0)));
         for post in &posts {
             if GEN_CANCEL.load(Ordering::SeqCst) {
                 break;
@@ -253,7 +265,7 @@ fn col_import(char_idx: usize, count: u32, ctx: &egui::Context) -> Result<(), St
                 skipped += 1; // videos are skipped ? pictures only
                 continue;
             }
-            let file_url = post.get("large_file_url").and_then(|x| x.as_str()).filter(|u| !u.is_empty()).or_else(|| post.get("file_url").and_then(|x| x.as_str())).unwrap_or("");
+            let file_url = post.get("file_url").and_then(|x| x.as_str()).filter(|u| !u.is_empty()).or_else(|| post.get("large_file_url").and_then(|x| x.as_str())).unwrap_or("");
             if file_url.is_empty() {
                 skipped += 1;
                 continue;

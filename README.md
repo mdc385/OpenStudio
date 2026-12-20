@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mdc385/OpenStudio/releases/latest"><img src="https://img.shields.io/badge/release-v1.9.4-ffa94d?style=for-the-badge&logo=github&logoColor=white" alt="Latest release" /></a>
+  <a href="https://github.com/mdc385/OpenStudio/releases/latest"><img src="https://img.shields.io/badge/release-v1.9.5-ffa94d?style=for-the-badge&logo=github&logoColor=white" alt="Latest release" /></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-3b82f6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Android-7.0%2B-3ddc84?style=for-the-badge&logo=android&logoColor=white" alt="Android 7.0+" />
   <img src="https://img.shields.io/badge/Rust-100%25-b7410e?style=for-the-badge&logo=rust&logoColor=white" alt="100% Rust" />
@@ -58,9 +58,9 @@ Get the latest build from **[GitHub Releases](https://github.com/mdc385/OpenStud
 | # | File | Platform | Notes |
 |---|---|---|---|
 | 1 | `openstudio_installer.exe` | Windows 10/11 x64 | Standard setup wizard (NSIS), no admin rights needed |
-| 2 | `OpenStudio-1.9.4-universal.apk` | Android 7.0+ | arm64-v8a + armeabi-v7a + x86_64 |
-| 3 | `OpenStudio-1.9.4-arm64-v8a.apk` | Android 7.0+ | ARM64 phones (smaller) |
-| 4 | `OpenStudio-1.9.4-armeabi-v7a.apk` | Android 7.0+ | 32-bit ARM devices |
+| 2 | `OpenStudio-1.9.5-universal.apk` | Android 7.0+ | arm64-v8a + armeabi-v7a + x86_64 |
+| 3 | `OpenStudio-1.9.5-arm64-v8a.apk` | Android 7.0+ | ARM64 phones (smaller) |
+| 4 | `OpenStudio-1.9.5-armeabi-v7a.apk` | Android 7.0+ | 32-bit ARM devices |
 
 > **Windows installer** — `openstudio_installer.exe` is a standard wizard: Welcome → License agreement → Components (Desktop shortcut) → Install folder → Start Menu folder → Installing → Finish (launch OpenStudio). Upgrades and reinstalls keep your models, runtime and settings; *Apps & Features* / `uninstall.exe` removes it (with a choice to keep or remove downloaded models, runtime and settings).
 
@@ -275,7 +275,7 @@ cargo build --release --bin OpenStudio
 Copy-Item target\release\OpenStudio.exe ..\..\dist\OpenStudio.exe -Force
 
 cd ..\..
-.\windows\installer\build.ps1 -Version 1.9.4      # needs NSIS 3 (winget install NSIS.NSIS / choco install nsis)
+.\windows\installer\build.ps1 -Version 1.9.5      # needs NSIS 3 (winget install NSIS.NSIS / choco install nsis)
 # -> dist\openstudio_installer.exe (standard NSIS wizard, ~6 MB)
 ```
 
@@ -316,7 +316,7 @@ The APKs are signed with the same certificate as previous releases (keystore pro
 
 | Version | Summary |
 |---|---|
-| **v1.9.4** | **Animation section** under Library: **Wan 2.2 Anime NSFW 5B · 3.0Pro** (Wan 2.2 TI2V-5B GGUF + NSFW Anime 3.0Pro LoRA) for 2–5 s NSFW anime clips — text→video and **picture→video** (`+` in the prompt bar imports a picture); own model downloads (~12.2 GB), duration 2–5 s, sizes 480p/720p, Fast/Normal/High, Stop button. **Speed & quality modes** (Fast / Normal / High quality) with optional helper models only in High; **LoRA downloader + automatic injection** in the prompt bar; **Model & System dropdown** (under the VRAM meter) with the real VRAM owner (PC / phone / ComfyUI / animation), Stop button, model lock while working, fast model swap and hidden-scrollbar full-card scrolling; stronger NSFW prompts & DPM++ 2M Karras speed tuning; **standard NSIS installer `openstudio_installer.exe`** (Welcome → License → Components → folder → Start Menu → Install → Finish, silent auto-update, keep/remove uninstaller) |
+| **v1.9.5** | **Animation section** under Library: **Wan 2.2 Anime NSFW 5B · 3.0Pro** (Wan 2.2 TI2V-5B GGUF + NSFW Anime 3.0Pro LoRA) for 2–5 s NSFW anime clips — text→video and **picture→video** (`+` in the prompt bar imports a picture); own model downloads (~12.2 GB), duration 2–5 s, sizes 480p/720p, Fast/Normal/High, Stop button. **Speed & quality modes** (Fast / Normal / High quality) with optional helper models only in High; **LoRA downloader + automatic injection** in the prompt bar; **Model & System dropdown** (under the VRAM meter) with the real VRAM owner (PC / phone / ComfyUI / animation), Stop button, model lock while working, fast model swap and hidden-scrollbar full-card scrolling; stronger NSFW prompts & DPM++ 2M Karras speed tuning; **standard NSIS installer `openstudio_installer.exe`** (Welcome → License → Components → folder → Start Menu → Install → Finish, silent auto-update, keep/remove uninstaller) |
 | **v1.8.1** | New **OpenStudio** brand icon across the whole project (Windows app/installer, Android launcher, widgets, in-app About, README banner), fresh Android & desktop screenshots, organized README, contributor attribution for **themdc (mdc385)**, sidebar chat-tap fix |
 | v1.8.0 | Rebrand **themdc (mdc385 · Xoventic)**, custom Open Studio License 1.1, cleaned repository & history, GitHub Actions CI, four-file releases (Windows + universal / arm64 / armv7 APKs) |
 | v1.7.0 | Android in-app APK update installer, keyboard/IME fixes, overlay click-through fixes, redesigned draggable Settings/About, cleaner notifications |
@@ -367,9 +367,9 @@ ComfyUI · PyTorch · diffusers · llama.cpp · egui/eframe · wgpu · IBM Plex 
 | # | الملف | النظام |
 |---|---|---|
 | 1 | `openstudio_installer.exe` | ويندوز 10/11 (64 بت) — مثبّت قياسي (NSIS) بدون صلاحيات مدير |
-| 2 | `OpenStudio-1.9.4-universal.apk` | أندرويد 7.0+ — arm64-v8a + armeabi-v7a + x86_64 |
-| 3 | `OpenStudio-1.9.4-arm64-v8a.apk` | أندرويد 7.0+ — الهواتف الحديثة (64 بت) |
-| 4 | `OpenStudio-1.9.4-armeabi-v7a.apk` | أندرويد 7.0+ — الأجهزة القديمة (32 بت) |
+| 2 | `OpenStudio-1.9.5-universal.apk` | أندرويد 7.0+ — arm64-v8a + armeabi-v7a + x86_64 |
+| 3 | `OpenStudio-1.9.5-arm64-v8a.apk` | أندرويد 7.0+ — الهواتف الحديثة (64 بت) |
+| 4 | `OpenStudio-1.9.5-armeabi-v7a.apk` | أندرويد 7.0+ — الأجهزة القديمة (32 بت) |
 
 > **مثبّت ويندوز:** `openstudio_installer.exe` معالج تثبيت قياسي: مرحبًا ← الترخيص ← المكوّنات (اختصار سطح المكتب) ← مجلد التثبيت ← مجلد قائمة ابدأ ← التثبيت ← إنهاء (تشغيل OpenStudio). التحديث وإعادة التثبيت يحتفظان بالنماذج والبرامج والإعدادات، والإزالة من «التطبيقات والميزات» أو `uninstall.exe` تخيّرك بين الاحتفاظ بكل ذلك أو حذفه.
 
