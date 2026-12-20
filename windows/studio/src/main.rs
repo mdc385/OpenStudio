@@ -22,11 +22,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 include!("prompt_algo.rs");
 // AI Assist (1.6.0): Prompt Director + Vision researcher/judge + LoRA registry + generation orchestrator
 include!("ai_assist.rs");
+// Animation studio (Wan 2.2 Anime NSFW 5B): model files, job runner, clips and UI
+include!("anim_assist.rs");
 
 // ------------------------------------------------------------------ constants
 const COMFY_URL: &str = "http://127.0.0.1:8188";
 /// Version shown in the UI, sent to the phone and compared with the latest GitHub release.
-const APP_VERSION: &str = "1.8.1";
+const APP_VERSION: &str = "1.9.0";
 const APP_AUTHOR: &str = "themdc (mdc385 · Xoventic)";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 
@@ -154,24 +156,44 @@ const VRAM_BY_PC: u8 = 1;
 const VRAM_BY_PHONE: u8 = 2;
 const VRAM_BY_COMFY: u8 = 3; // already loaded in ComfyUI (previous session / direct use)
 
+/// Which kind of model currently owns the GPU: an image model, or the animation (video) model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VramOwnerKind {
+    Image(ModelKind),
+    Animation,
+}
+impl VramOwnerKind {
+    fn label(self) -> &'static str {
+        match self {
+            VramOwnerKind::Image(m) => m.short(),
+            VramOwnerKind::Animation => "Wan Anime NSFW 5B",
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            VramOwnerKind::Image(m) => m.key(),
+            VramOwnerKind::Animation => "wan-anime-nsfw-5b",
+        }
+    }
+}
+
 /// Single source of truth for "which model is loaded in VRAM" and "is it working right now".
-/// Every generation (desktop UI, phone request, self-test) marks itself active for its whole run
-/// (planning → sampling → judging), so the UI can show the real model and lock model switching
-/// until the current one has finished its work.
+/// Every generation (desktop UI, phone request, animation job, self-test) marks itself active for
+/// its whole run so the UI can show the real model and lock model switching until it finishes.
 #[derive(Clone, Default)]
 struct VramNow {
-    /// model actually resident in GPU memory (ComfyUI cache or the SANA worker); None = nothing loaded
-    resident: Option<ModelKind>,
+    /// model actually resident in GPU memory (ComfyUI cache, SANA worker or the video model)
+    resident: Option<VramOwnerKind>,
     /// who loaded it (VRAM_BY_*)
     origin: u8,
     /// unix millis when it became resident
     since: u64,
-    /// a generation is running right now with this model: no other model may load meanwhile
-    active: Option<ModelKind>,
+    /// a job is running right now with this model: no other model may load meanwhile
+    active: Option<VramOwnerKind>,
     active_origin: u8,
-    /// unix millis when the running generation started
+    /// unix millis when the running job started
     active_since: u64,
-    /// job token of the active generation (late results of stopped jobs must not unlock a new job)
+    /// job token of the active job (late results of stopped jobs must not unlock a new one)
     active_token: u64,
     /// while active: the requested model is not resident yet (still loading into the GPU)
     loading: bool,
@@ -184,8 +206,8 @@ fn vram_now() -> &'static Mutex<VramNow> {
 fn vram_snapshot() -> VramNow {
     vram_now().lock().map(|v| v.clone()).unwrap_or_default()
 }
-/// The model + requester of the generation running right now (the model lock).
-fn vram_active() -> Option<(ModelKind, u8)> {
+/// The model + requester of the job running right now (the model lock).
+fn vram_active() -> Option<(VramOwnerKind, u8)> {
     let v = vram_snapshot();
     v.active.map(|m| (m, v.active_origin))
 }
@@ -193,8 +215,8 @@ fn vram_active() -> Option<(ModelKind, u8)> {
 fn gen_busy_any() -> bool {
     ACTIVE_GEN.load(Ordering::SeqCst) || vram_active().is_some()
 }
-/// A generation begins: lock its model for the whole job. Returns the job token for `vram_end`.
-fn vram_begin(kind: ModelKind, origin: u8) -> u64 {
+/// A job begins: lock its model for the whole run. Returns the job token for `vram_end`.
+fn vram_begin(kind: VramOwnerKind, origin: u8) -> u64 {
     let token = VRAM_TOKEN_SEQ.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut v) = vram_now().lock() {
         v.active = Some(kind);
@@ -206,7 +228,7 @@ fn vram_begin(kind: ModelKind, origin: u8) -> u64 {
     token
 }
 /// The model is actually being loaded / used on the GPU (ComfyUI prompt queued, SANA worker ready).
-fn vram_resident(kind: ModelKind, origin: u8) {
+fn vram_resident(kind: VramOwnerKind, origin: u8) {
     if let Ok(mut v) = vram_now().lock() {
         let changed = v.resident != Some(kind) || v.origin != origin;
         v.resident = Some(kind);
@@ -217,8 +239,8 @@ fn vram_resident(kind: ModelKind, origin: u8) {
         v.loading = false;
     }
 }
-/// The generation finished (success, error or stop): unlock the model. It stays marked as
-/// resident until ComfyUI/SANA frees it or a different model replaces it.
+/// The job finished (success, error or stop): unlock the model. It stays marked as resident
+/// until ComfyUI/SANA frees it or a different model replaces it.
 fn vram_end(token: u64) {
     if let Ok(mut v) = vram_now().lock() {
         if v.active_token == token {
@@ -233,7 +255,7 @@ fn vram_end(token: u64) {
 /// `/free` was sent to ComfyUI: its cached model(s) are no longer in VRAM.
 fn vram_comfy_freed() {
     if let Ok(mut v) = vram_now().lock() {
-        if v.resident != Some(ModelKind::SanaSprint) {
+        if !matches!(v.resident, Some(VramOwnerKind::Image(ModelKind::SanaSprint))) {
             v.resident = None;
             v.origin = 0;
             v.since = 0;
@@ -243,7 +265,7 @@ fn vram_comfy_freed() {
 /// ComfyUI went offline: whatever it had cached is gone (the SANA worker is independent).
 fn vram_comfy_down() {
     if let Ok(mut v) = vram_now().lock() {
-        if v.resident != Some(ModelKind::SanaSprint) && v.active.is_none() {
+        if !matches!(v.resident, Some(VramOwnerKind::Image(ModelKind::SanaSprint))) && v.active.is_none() {
             v.resident = None;
             v.origin = 0;
             v.since = 0;
@@ -274,17 +296,17 @@ fn stop_sana_worker() {
         thread::sleep(Duration::from_millis(110));
     }
     if let Ok(mut v) = vram_now().lock() {
-        if v.resident == Some(ModelKind::SanaSprint) {
+        if matches!(v.resident, Some(VramOwnerKind::Image(ModelKind::SanaSprint))) {
             v.resident = None;
             v.origin = 0;
             v.since = 0;
         }
     }
 }
-/// Before a generation with `next` starts: if a different model is sitting idle in VRAM, free
-/// it first (the SANA worker is shut down, ComfyUI's cached model is unloaded) so the new model
-/// gets the whole GPU. Nothing happens while another job is still running: callers gate that.
-fn vram_prepare_switch(next: ModelKind) {
+/// Before a job with `next` starts: if a different model is sitting idle in VRAM, free it first
+/// (SANA worker shut down, ComfyUI's cached model unloaded) so the new one gets the whole GPU.
+/// Video jobs need the host RAM too, so switching to/from the animation model frees the RAM cache.
+fn vram_prepare_switch(next: VramOwnerKind) {
     let v = vram_snapshot();
     if v.active.is_some() {
         return;
@@ -293,17 +315,22 @@ fn vram_prepare_switch(next: ModelKind) {
     if prev == next {
         return;
     }
-    if prev == ModelKind::SanaSprint {
-        stop_sana_worker();
-    } else if next != ModelKind::SanaSprint {
-        // ComfyUI unloads its cached checkpoint from VRAM before the new one is requested.
-        // free_memory stays false: keeping the host-RAM copy makes switching back much faster.
-        let a = ureq::AgentBuilder::new().timeout(Duration::from_millis(1500)).build();
-        let _ = a.post(&format!("{COMFY_URL}/free")).send_json(json!({"unload_models": true, "free_memory": false}));
-        vram_comfy_freed();
-        thread::sleep(Duration::from_millis(250));
+    match prev {
+        VramOwnerKind::Image(ModelKind::SanaSprint) => {
+            stop_sana_worker();
+            // SANA did not use ComfyUI's VRAM cache; nothing more to free here
+        }
+        _ => {
+            // ComfyUI unloads its cached model from VRAM before the new one is requested.
+            // free_memory stays false for image?image swaps (fast switching back thanks to the
+            // host-RAM copy) and is true when the animation model is involved (needs the RAM).
+            let video = matches!(prev, VramOwnerKind::Animation) || matches!(next, VramOwnerKind::Animation);
+            let a = ureq::AgentBuilder::new().timeout(Duration::from_millis(1500)).build();
+            let _ = a.post(&format!("{COMFY_URL}/free")).send_json(json!({"unload_models": true, "free_memory": video}));
+            vram_comfy_freed();
+            thread::sleep(Duration::from_millis(if video { 450 } else { 250 }));
+        }
     }
-    // next == SanaSprint from a ComfyUI model: run_generation_sana sends /free itself before loading SANA
 }
 
 // ---- ComfyUI log probe: picks up models ComfyUI already holds (previous app session / direct use) ----
@@ -344,14 +371,14 @@ fn comfy_log_apply_model(kind: ModelKind, legacy: bool) {
     if st.active.is_some() {
         return;
     }
-    if st.resident == Some(kind) && !legacy {
+    if st.resident == Some(VramOwnerKind::Image(kind)) && !legacy {
         return; // our own load (already attributed to PC / phone) or same model
     }
     // a SANA worker that is still alive keeps owning its own VRAM note
-    if st.resident == Some(ModelKind::SanaSprint) && sana_health().is_some() {
+    if st.resident == Some(VramOwnerKind::Image(ModelKind::SanaSprint)) && sana_health().is_some() {
         return;
     }
-    st.resident = Some(kind);
+    st.resident = Some(VramOwnerKind::Image(kind));
     st.origin = VRAM_BY_COMFY;
     st.since = now_millis() as u64;
 }
@@ -927,6 +954,9 @@ const IC_MONITOR: &str = "\u{e11d}";
 const IC_SMARTPHONE: &str = "\u{e163}";
 const IC_MEMORY_STICK: &str = "\u{e445}";
 const IC_GAUGE: &str = "\u{e1bf}";
+const IC_CLAPPERBOARD: &str = "\u{e29b}";
+const IC_PLAY: &str = "\u{e13c}";
+const IC_FILM: &str = "\u{e0d0}";
 const IC_COMMAND: &str = "\u{e09a}";
 const IC_LOADER: &str = "\u{e10a}";
 const IC_WAND: &str = "\u{e357}";
@@ -1175,6 +1205,18 @@ enum Action {
     SizePreset(usize),
     /// Prompt-bar speed / quality preset (GEN_FAST / GEN_NORMAL / GEN_HIGH).
     SelectGenMode(u8),
+    // Animation section (Wan 2.2 Anime NSFW 5B clips)
+    OpenAnim,
+    AnimPickImage { open_view: bool },
+    AnimClearImage,
+    AnimDownload(usize),
+    AnimDownloadAll,
+    AnimRemove(usize),
+    AnimGenerate,
+    AnimPlayClip(String),
+    AnimShowClip(String),
+    AnimDeleteClip(String),
+    AnimOpenFolder,
     // LoRA popover (download + inject)
     LoraClose,
     LoraSetEnabled(String, bool),
@@ -1231,6 +1273,12 @@ struct StudioApp {
     lora_url: String,
     lora_triggers: String,
     lora_strength: String,
+    /// Animation section (own view under Library): Wan 2.2 Anime NSFW 5B clip generator.
+    anim_open: bool,
+    anim_input: Option<String>,
+    anim_input_tex: Option<(String, egui::TextureHandle)>,
+    anim_dur: u32,
+    anim_size_idx: u8,
     input: String,
 
     workspaces: Vec<Workspace>,
@@ -1349,6 +1397,11 @@ impl StudioApp {
             lora_url: String::new(),
             lora_triggers: String::new(),
             lora_strength: "0.85".into(),
+            anim_open: false,
+            anim_input: None,
+            anim_input_tex: None,
+            anim_dur: 4,
+            anim_size_idx: 0,
             input: String::new(),
             workspaces: Vec::new(),
             active_ws: 0,
@@ -1723,7 +1776,7 @@ impl StudioApp {
             let _ = ureq::post(&format!("{COMFY_URL}/interrupt")).call();
         });
         // SANA-Sprint has its own worker without an interrupt endpoint: stop it so the job ends
-        if vram_active().map(|(m, _)| m == ModelKind::SanaSprint).unwrap_or(false) {
+        if matches!(vram_active(), Some((VramOwnerKind::Image(ModelKind::SanaSprint), _))) {
             thread::spawn(stop_sana_worker);
         }
         self.busy = false;
@@ -1749,13 +1802,20 @@ impl StudioApp {
             return;
         }
         // one model owns the GPU at a time: never start another model while one is still working
-        if let Some((m, by)) = vram_active() {
-            if by == VRAM_BY_PHONE {
-                self.toast(T(&format!("{} is still generating on your phone — wait for it to finish", m.short())));
-            } else if m != self.model {
-                self.toast(T(&format!("{} is still generating — wait for it to finish before loading another model", m.short())));
-            } else {
-                self.toast(ms("PC is busy generating another image — wait for it to finish", "الحاسوب مشغول بإنشاء صورة أخرى — انتظر حتى تنتهي"));
+        if let Some((owner, by)) = vram_active() {
+            match owner {
+                VramOwnerKind::Animation => {
+                    self.toast(ms("The animation model is still working — wait for it to finish", "نموذج الأنيميشن ما زال يعمل — انتظر حتى ينتهي"));
+                }
+                VramOwnerKind::Image(m) => {
+                    if by == VRAM_BY_PHONE {
+                        self.toast(T(&format!("{} is still generating on your phone — wait for it to finish", m.short())));
+                    } else if m != self.model {
+                        self.toast(T(&format!("{} is still generating — wait for it to finish before loading another model", m.short())));
+                    } else {
+                        self.toast(ms("PC is busy generating another image — wait for it to finish", "الحاسوب مشغول بإنشاء صورة أخرى — انتظر حتى تنتهي"));
+                    }
+                }
             }
             return;
         }
@@ -1821,11 +1881,11 @@ impl StudioApp {
             return false;
         }
         if let Some((cur, by)) = vram_active() {
-            if cur != m {
+            if cur != VramOwnerKind::Image(m) {
                 let msg = if is_ar() {
-                    format!("{} ما زال يعمل على {} — انتظر حتى ينتهي قبل تحميل نموذج آخر", cur.short(), if by == VRAM_BY_PHONE { "الهاتف" } else { "الحاسوب" })
+                    format!("{} ما زال يعمل على {} — انتظر حتى ينتهي قبل تحميل نموذج آخر", cur.label(), if by == VRAM_BY_PHONE { "الهاتف" } else { "الحاسوب" })
                 } else {
-                    format!("{} is still working on the {} — wait for it to finish before loading another model", cur.short(), if by == VRAM_BY_PHONE { "phone" } else { "PC" })
+                    format!("{} is still working on the {} — wait for it to finish before loading another model", cur.label(), if by == VRAM_BY_PHONE { "phone" } else { "PC" })
                 };
                 self.toast(msg);
                 return false;
@@ -2289,14 +2349,14 @@ fn draw_top_bar(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
         let by = vnow.active_origin;
         let who = if by == VRAM_BY_PHONE { tr("from phone", "من الهاتف") } else { tr("from PC", "من الحاسوب") };
         let head = if vnow.resident == Some(am) { tr("Generating now", "جارٍ التوليد الآن") } else { tr("Loading into VRAM", "جارٍ التحميل إلى الذاكرة") };
-        (format!("{head}: {} · {who} · {}", am.short(), tr("click for details", "اضغط للتفاصيل")), c_accent(), 0.55 + 0.45 * ((t * 4.0).sin() as f32).abs())
+        (format!("{head}: {} · {who} · {}", am.label(), tr("click for details", "اضغط للتفاصيل")), c_accent(), 0.55 + 0.45 * ((t * 4.0).sin() as f32).abs())
     } else if let Some(rm) = vnow.resident {
         let who = match vnow.origin {
             VRAM_BY_PHONE => tr("loaded from phone", "محمّل من الهاتف"),
             VRAM_BY_COMFY => tr("already loaded in ComfyUI", "محمّل مسبقًا في ComfyUI"),
             _ => tr("loaded from PC", "محمّل من الحاسوب"),
         };
-        (format!("{}: {} · {who} · {}", tr("In VRAM", "في ذاكرة كارت الشاشة"), rm.short(), tr("idle", "خامل")), c_green(), 1.0)
+        (format!("{}: {} · {who} · {}", tr("In VRAM", "في ذاكرة كارت الشاشة"), rm.label(), tr("idle", "خامل")), c_green(), 1.0)
     } else {
         (format!("{} — {}", tr("No model loaded in VRAM", "لا يوجد نموذج محمّل في ذاكرة كارت الشاشة"), tr("click to inspect", "اضغط للاستعراض")), rgb(84, 90, 98), 1.0)
     };
@@ -2621,6 +2681,43 @@ fn draw_sidebar(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
         }
         ui.add_space(2.0);
     }
+    // Animation nav row (Wan 2.2 Anime NSFW 5B clips) — its own section under Library
+    {
+        let bw = w - 20.0;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(bw, 32.0), egui::Sense::click());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let active = app.anim_open;
+        let hv = anim_bool(ui.ctx(), ui.id().with("animnav"), resp.hovered() || active, 0.12);
+        let p = ui.painter();
+        if active {
+            p.rect_filled(rect, CornerRadius::same(9), c_card_hi());
+            let bx = if rtl { rect.right() - 3.0 } else { rect.left() + 1.0 };
+            p.rect_filled(Rect::from_min_size(egui::pos2(bx, rect.top() + 7.0), Vec2::new(2.5, rect.height() - 14.0)), CornerRadius::same(2), c_accent());
+        } else if hv > 0.01 {
+            p.rect_filled(rect, CornerRadius::same(9), c_card_hi().gamma_multiply(hv * 0.7));
+        }
+        let col = lerp_color(c_muted(), c_text(), if active { 1.0 } else { hv });
+        let icol = if active { c_accent() } else { col };
+        let label = T(tr("Animation", "الأنيميشن"));
+        let run_dot = anim_running();
+        if rtl {
+            paint_icon(p, egui::pos2(rect.right() - 20.0, rect.center().y), IC_CLAPPERBOARD, 14.0, icol);
+            p.text(egui::pos2(rect.right() - 36.0, rect.center().y), Align2::RIGHT_CENTER, label, FontId::new(12.5, FontFamily::Monospace), col);
+            if run_dot {
+                p.circle_filled(egui::pos2(rect.left() + 14.0, rect.center().y), 3.2, c_amber());
+            }
+        } else {
+            paint_icon(p, egui::pos2(rect.left() + 20.0, rect.center().y), IC_CLAPPERBOARD, 14.0, icol);
+            p.text(egui::pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::new(12.5, FontFamily::Monospace), col);
+            if run_dot {
+                p.circle_filled(egui::pos2(rect.right() - 14.0, rect.center().y), 3.2, c_amber());
+            }
+        }
+        if resp.clicked() {
+            actions.push(Action::OpenAnim);
+        }
+        ui.add_space(2.0);
+    }
     // Chats header
     ui.add_space(10.0);
     if rtl {
@@ -2637,7 +2734,7 @@ fn draw_sidebar(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
     }
     ui.add_space(4.0);
     // saved conversations only (newest first) — click to reopen and continue, "⋯" for rename / delete
-    let active_sid = if app.library_open { None } else { app.active_sid() };
+    let active_sid = if app.library_open || app.anim_open { None } else { app.active_sid() };
     let mut sids: Vec<usize> = app.sessions.values().filter(|s| s.saved).map(|s| s.id).collect();
     sids.sort_by(|a, b| {
         let ua = app.sessions.get(a).map(|s| s.updated).unwrap_or(0);
@@ -3700,8 +3797,10 @@ fn draw_composer(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Actio
             let row_layout = if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) };
             ui.with_layout(row_layout, |ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                // [+] button (does nothing for now)
-                let _ = icon_button(ui, "plusbtn", 28.0, false, IC_PLUS);
+                // [+] imports a picture and opens it in the Animation section (picture -> NSFW animation)
+                if icon_button(ui, "plusbtn", 28.0, false, IC_PLUS).on_hover_text(T(tr("Import a picture to animate it (Animation)", "استيراد صورة لتحريكها (الأنيميشن)"))).clicked() {
+                    actions.push(Action::AnimPickImage { open_view: true });
+                }
                 ui.add_space(3.0);
                 // speed / quality preset: Fast · Normal · High quality (helpers only in High)
                 let mode_label = T(gen_mode_label(app.gen_mode));
@@ -3771,9 +3870,9 @@ fn draw_composer(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Actio
                             if can_send {
                                 actions.push(Action::Submit);
                             } else if has_text {
-                                if let Some((m, by)) = vram_active() {
+                                if let Some((owner, by)) = vram_active() {
                                     let who = if by == VRAM_BY_PHONE { tr("phone", "الهاتف") } else { tr("PC", "الحاسوب") };
-                                    actions.push(Action::Toast(T(&format!("{} is still working on the {} — wait for it to finish", m.short(), who))));
+                                    actions.push(Action::Toast(T(&format!("{} is still working on the {} — wait for it to finish", owner.label(), who))));
                                 } else if !app.comfy_up && !app.busy {
                                     actions.push(Action::Toast(ms("ComfyUI is still loading — the Create button unlocks automatically", "ما زال ComfyUI قيد التحميل — سيُفتح زر الإنشاء تلقائيًا عند الجاهزية")));
                                 }
@@ -3790,13 +3889,13 @@ fn draw_composer(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Actio
         let busy_model = vram_active();
         let hint = |kind: ModelKind, ok: bool, en: &'static str, ar: &'static str| -> String {
             if let Some((cur, by)) = busy_model {
-                if cur != kind {
-                    // another model owns the GPU until its job finishes
+                if cur != VramOwnerKind::Image(kind) {
+                    // another model (image or animation) owns the GPU until its job finishes
                     let who = if by == VRAM_BY_PHONE { tr("phone", "الهاتف") } else { tr("PC", "الحاسوب") };
                     return if is_ar() {
-                        format!("مقفل · {} يعمل على {}", cur.short(), who)
+                        format!("مقفل · {} يعمل على {}", cur.label(), who)
                     } else {
-                        format!("locked · {} is working on {}", cur.short(), who)
+                        format!("locked · {} is working on {}", cur.label(), who)
                     };
                 }
             }
@@ -4370,11 +4469,12 @@ impl eframe::App for StudioApp {
         self.poll_library(ctx);
         let has_pending = self.busy;
         let remote_busy = gen_busy_any() && !self.busy;
-        if has_pending || remote_busy || self.gpu_open || self.lora_open || self.menu != 0 || self.palette_open || self.settings_open || self.ws_dialog_open || self.sidebar_open || self.library_open || self.lib_viewer.is_some() || self.share_open || self.pin_open || self.power_open || self.mgr_open {
-            ctx.request_repaint_after(Duration::from_millis(if has_pending || remote_busy { 40 } else { 120 }));
+        let anim_busy = anim_running() || anim_any_download();
+        if has_pending || remote_busy || anim_busy || self.gpu_open || self.lora_open || self.anim_open || self.menu != 0 || self.palette_open || self.settings_open || self.ws_dialog_open || self.sidebar_open || self.library_open || self.lib_viewer.is_some() || self.share_open || self.pin_open || self.power_open || self.mgr_open {
+            ctx.request_repaint_after(Duration::from_millis(if has_pending || remote_busy || anim_busy { 60 } else { 120 }));
         }
         // downloads / update check: keep the progress bars alive
-        if mgr_any_active() || ai_installing() || self.ai_open {
+        if mgr_any_active() || ai_installing() || anim_any_download() || anim_running() || self.ai_open {
             ctx.request_repaint_after(Duration::from_millis(140));
         }
         // keyboard shortcuts
@@ -4469,7 +4569,7 @@ impl eframe::App for StudioApp {
         }
 
         // ---- composer (bottom) ----
-        if !self.library_open {
+        if !self.library_open && !self.anim_open {
         egui::Panel::bottom("composer_panel")
             .frame(egui::Frame::default().fill(c_bg()).inner_margin(Margin { left: 0, right: 0, top: 10, bottom: 12 }))
             .show(root_ui, |ui| {
@@ -4520,6 +4620,10 @@ impl eframe::App for StudioApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::default().fill(c_bg()).inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 0 }))
             .show(root_ui, |ui| {
+                if self.anim_open {
+                    draw_anim_view(self, ui, &mut actions, ctx);
+                    return;
+                }
                 if self.library_open {
                     draw_library(self, ui, &mut actions, ctx);
                     return;
@@ -4620,30 +4724,42 @@ impl eframe::App for StudioApp {
                 Action::StopAny => {
                     if self.busy {
                         self.stop_pc_generation();
-                    } else if let Some((m, _)) = vram_active() {
-                        // phone / remote job: cancel every unfinished phone job and interrupt the GPU work
-                        let mut any = false;
-                        if let Ok(all) = jobs().lock() {
-                            for j in all.iter() {
-                                if let Ok(mut st) = j.state.lock() {
-                                    if !st.done {
-                                        st.canceled = true;
-                                        any = true;
+                    } else if let Some((owner, _)) = vram_active() {
+                        match owner {
+                            VramOwnerKind::Animation => {
+                                GEN_CANCEL.store(true, Ordering::SeqCst);
+                                thread::spawn(|| {
+                                    let _ = ureq::post(&format!("{COMFY_URL}/interrupt")).call();
+                                });
+                                log_model_event(ms("animation stopped", "تم إيقاف الأنيميشن"));
+                                self.toast(ms("animation stopped", "تم إيقاف الأنيميشن"));
+                            }
+                            VramOwnerKind::Image(m) => {
+                                // phone / remote job: cancel every unfinished phone job and interrupt the GPU work
+                                let mut any = false;
+                                if let Ok(all) = jobs().lock() {
+                                    for j in all.iter() {
+                                        if let Ok(mut st) = j.state.lock() {
+                                            if !st.done {
+                                                st.canceled = true;
+                                                any = true;
+                                            }
+                                        }
                                     }
                                 }
+                                if any {
+                                    GEN_CANCEL.store(true, Ordering::SeqCst);
+                                    thread::spawn(|| {
+                                        let _ = ureq::post(&format!("{COMFY_URL}/interrupt")).call();
+                                    });
+                                    if m == ModelKind::SanaSprint {
+                                        // SANA runs in its own worker: stop it so the VRAM is released and the job ends
+                                        thread::spawn(stop_sana_worker);
+                                    }
+                                    log_model_event(ms("generation stopped", "تم إيقاف التوليد"));
+                                    self.toast(ms("generation stopped", "تم إيقاف التوليد"));
+                                }
                             }
-                        }
-                        if any {
-                            GEN_CANCEL.store(true, Ordering::SeqCst);
-                            thread::spawn(|| {
-                                let _ = ureq::post(&format!("{COMFY_URL}/interrupt")).call();
-                            });
-                            if m == ModelKind::SanaSprint {
-                                // SANA runs in its own worker: stop it so the VRAM is released and the job ends
-                                thread::spawn(stop_sana_worker);
-                            }
-                            log_model_event(ms("generation stopped", "تم إيقاف التوليد"));
-                            self.toast(ms("generation stopped", "تم إيقاف التوليد"));
                         }
                     }
                 }
@@ -4714,10 +4830,12 @@ impl eframe::App for StudioApp {
                 }
                 Action::NewSession => {
                     self.library_open = false;
+                    self.anim_open = false;
                     self.new_session(true);
                 }
                 Action::SelectTab(pos) => {
                     self.library_open = false;
+                    self.anim_open = false;
                     if pos < self.tabs.len() {
                         self.active_tab = pos;
                     }
@@ -4725,6 +4843,7 @@ impl eframe::App for StudioApp {
                 Action::CloseTab(pos) => self.close_tab(pos),
                 Action::OpenSessionTab(sid) => {
                     self.library_open = false;
+                    self.anim_open = false;
                     if let Some(pos) = self.tabs.iter().position(|t| *t == sid) {
                         self.active_tab = pos;
                     } else {
@@ -4824,7 +4943,71 @@ impl eframe::App for StudioApp {
                 Action::OpenFolder(path) => {
                     let _ = Command::new("explorer.exe").arg(format!("/select,{}", path)).spawn();
                 }
+                Action::OpenAnim => {
+                    self.anim_open = true;
+                    self.library_open = false;
+                    self.lib_viewer = None;
+                    self.menu = 0;
+                    self.gpu_open = false;
+                    self.lora_open = false;
+                    ctx.request_repaint();
+                }
+                Action::AnimPickImage { open_view } => {
+                    if let Some(p) = pick_anim_image_file() {
+                        self.anim_input = Some(p);
+                        self.anim_input_tex = None;
+                        if open_view {
+                            self.anim_open = true;
+                            self.library_open = false;
+                            self.menu = 0;
+                        }
+                        self.toast(ms("Picture attached — describe the motion and press Generate animation", "تم إرفاق الصورة — صف الحركة واضغط إنشاء الأنيميشن"));
+                    }
+                }
+                Action::AnimClearImage => {
+                    self.anim_input = None;
+                    self.anim_input_tex = None;
+                }
+                Action::AnimDownload(i) => start_anim_download(i),
+                Action::AnimDownloadAll => {
+                    let missing = anim_missing();
+                    if missing.is_empty() {
+                        self.toast(ms("Animation model files are already downloaded", "ملفات نموذج الأنيميشن منزّلة بالفعل"));
+                    } else {
+                        for i in missing {
+                            start_anim_download(i);
+                        }
+                        self.toast(ms("Downloading the animation model files… (~12.2 GB, resumable)", "جارٍ تنزيل ملفات نموذج الأنيميشن… (~12.2 GB، قابل للاستكمال)"));
+                    }
+                }
+                Action::AnimRemove(i) => {
+                    if remove_anim_file(i) {
+                        self.toast(ms("Removed", "تم الحذف"));
+                    } else {
+                        self.toast(ms("Cannot remove a model file while an animation is running", "لا يمكن حذف ملف نموذج أثناء تشغيل أنيميشن"));
+                    }
+                }
+                Action::AnimGenerate => match start_animation_job(&self.input, self.anim_input.clone(), self.anim_dur, self.anim_size_idx, self.gen_mode, ctx) {
+                    Ok(()) => {
+                        // keep the start picture attached so the user can tweak the prompt / duration and run again
+                        log_model_event(format!("{} · {}s · {}", ANIM_MODEL_TITLE, self.anim_dur, tr("animation started", "بدأ إنشاء الأنيميشن")));
+                    }
+                    Err(e) => self.toast(e),
+                },
+                Action::AnimPlayClip(p) => open_path_default(&p),
+                Action::AnimShowClip(p) => show_in_folder(&p),
+                Action::AnimDeleteClip(p) => {
+                    let path = PathBuf::from(&p);
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(path.with_extension("json"));
+                }
+                Action::AnimOpenFolder => {
+                    let d = anim_clips_dir();
+                    let _ = std::fs::create_dir_all(&d);
+                    let _ = Command::new("explorer.exe").arg(&d).spawn();
+                }
                 Action::OpenLibrary => {
+                    self.anim_open = false;
                     self.library_open = true;
                     self.lib_viewer = None;
                     self.lib_filter_model = 0;
@@ -7970,7 +8153,8 @@ fn fetch_latest_release() -> Result<Option<UpdateInfo>, String> {
         return Err("GitHub: unexpected release redirect".into());
     }
     let base = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}");
-    let exe_name = format!("OpenStudio-Setup-{version}-win-x64.exe");
+    // the Windows installer asset has the fixed name `openstudio_installer.exe` in every release
+    let exe_name = "openstudio_installer.exe".to_string();
     Ok(Some(UpdateInfo {
         version: version.clone(),
         tag: tag.clone(),
@@ -8026,7 +8210,7 @@ fn start_update_download() {
     }
     mgr_wake();
     thread::spawn(move || {
-        let name = info.exe_name.clone().unwrap_or_else(|| format!("OpenStudio-Setup-{}.exe", info.version));
+        let name = info.exe_name.clone().unwrap_or_else(|| "openstudio_installer.exe".to_string());
         let dir = data_dir().join("updates");
         let _ = std::fs::create_dir_all(&dir);
         let dest = dir.join(&name);
@@ -8045,10 +8229,13 @@ fn start_update_download() {
                     p.stage = tr("Starting the installer…", "جارٍ تشغيل المثبّت…").to_string();
                 });
                 mgr_wake();
-                // the installer waits for this process to exit (it kills OpenStudio.exe), updates
-                // the app folder and launches the new version
+                // The installer is a standard NSIS setup: `/S` runs it silently, `/D=` sets the
+                // install folder (must be the last, unquoted argument). It waits for this app to
+                // exit, updates the app folder in place (models / runtimes / data are kept) and then
+                // relaunches the new version.
                 let mut cmd = Command::new(&dest);
-                cmd.arg("--update").arg("--dir").arg(app_dir());
+                cmd.arg("/S");
+                cmd.raw_arg(format!("/D={}", app_dir().display()));
                 match cmd.spawn() {
                     Ok(_) => {
                         thread::sleep(Duration::from_millis(800));
@@ -8765,9 +8952,12 @@ fn draw_gpu_popup(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<Ac
                                         );
                                         if let Some(m) = hero_model {
                                             let icon_x = if rtl { row.right() - 16.0 } else { row.left() + 16.0 };
-                                            paint_model_icon(ui, egui::pos2(icon_x, cy), m, 28.0);
+                                            match m {
+                                                VramOwnerKind::Image(mk) => paint_model_icon(ui, egui::pos2(icon_x, cy), mk, 28.0),
+                                                VramOwnerKind::Animation => paint_icon(&p, egui::pos2(icon_x, cy), IC_CLAPPERBOARD, 26.0, c_accent()),
+                                            }
                                             let f = FontId::new(16.0, FontFamily::Name(Arc::from("sans-medium")));
-                                            let name = T(m.short());
+                                            let name = T(m.label());
                                             let nx = if rtl { icon_x - 24.0 } else { icon_x + 24.0 };
                                             p.text(egui::pos2(nx, cy), if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, name, f, c_text());
                                         } else {
@@ -9546,7 +9736,7 @@ fn handle_http(stream: TcpStream) {
                 "runtime": runtime_present(),
                 "sizes": sizes,
                 // live VRAM owner (PC or phone) so remote clients can show / respect the loaded model
-                "loaded_model": shown.map(|m| m.key()).unwrap_or(""),
+                "loaded_model": shown.map(|o| o.key()).unwrap_or(""),
                 "loaded_by": if shown.is_some() { loaded_by } else { "" },
                 "loaded_in_vram": shown.is_some() && vr.resident == shown,
                 "working": vr.active.is_some(),
@@ -9576,12 +9766,13 @@ fn handle_http(stream: TcpStream) {
             let (width, height) = SIZES.iter().find(|(l, _)| *l == size_label).map(|(_, s)| *s).unwrap_or((1024, 1024));
             if ACTIVE_GEN.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
                 let busy_err = match vram_active() {
-                    Some((m, by)) if m != model => format!(
+                    Some((VramOwnerKind::Image(m), by)) if m != model => format!(
                         "{} is still generating on the {} — wait for it to finish before loading another model",
                         m.short(),
                         if by == VRAM_BY_PHONE { "phone" } else { "PC" }
                     ),
-                    Some((m, by)) => format!("{} is already generating on the {} — wait for it to finish", m.short(), if by == VRAM_BY_PHONE { "phone" } else { "PC" }),
+                    Some((VramOwnerKind::Image(m), by)) => format!("{} is already generating on the {} — wait for it to finish", m.short(), if by == VRAM_BY_PHONE { "phone" } else { "PC" }),
+                    Some((VramOwnerKind::Animation, _)) => "The animation model is working on the PC — wait for it to finish".to_string(),
                     None => "PC is busy generating another image".to_string(),
                 };
                 http_json(stream, 409, json!({"ok": false, "busy": true, "error": busy_err}));
@@ -9929,7 +10120,7 @@ fn run_generation_sana(p: &GenParams, dest_dir: &PathBuf, print: bool, progress:
             }
             if h.get("ready").and_then(|x| x.as_bool()).unwrap_or(false) {
                 SANA_READY.store(true, Ordering::SeqCst);
-                vram_resident(ModelKind::SanaSprint, p.origin);
+                vram_resident(VramOwnerKind::Image(ModelKind::SanaSprint), p.origin);
                 break;
             }
             if last_cb.elapsed().as_secs() >= 1 {
@@ -10082,7 +10273,7 @@ fn run_generation_core(p: &GenParams, dest_dir: &PathBuf, print: bool, progress:
     let v: serde_json::Value = resp.into_json().map_err(|e| format!("bad /prompt response: {e}"))?;
     let pid = v.get("prompt_id").and_then(|x| x.as_str()).ok_or_else(|| format!("no prompt_id in response: {v}"))?.to_string();
     // the model is now being loaded into VRAM on behalf of whichever side asked (PC or phone)
-    vram_resident(p.model, p.origin);
+    vram_resident(VramOwnerKind::Image(p.model), p.origin);
     if print {
         println!("queued prompt_id={pid}");
     }

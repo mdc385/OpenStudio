@@ -51,19 +51,22 @@ jobs:
           cargo build --release --bin OpenStudio
           New-Item -ItemType Directory -Force ../../dist | Out-Null
           Copy-Item target/release/OpenStudio.exe ../../dist/OpenStudio.exe -Force
-      - name: Build installer
+      - name: Build installer (NSIS)
         shell: pwsh
         run: |
-          cd windows/installer
-          $env:CARGO_TARGET_DIR = (Resolve-Path ../studio/target).Path
-          cargo build --release
-          $out = "../../dist/OpenStudio-Setup-${{ needs.version.outputs.version }}-win-x64.exe"
-          Copy-Item "$env:CARGO_TARGET_DIR/release/OpenStudio-Setup.exe" $out -Force
-          Get-Item $out | Select-Object Name, Length
+          $ver = "${{ needs.version.outputs.version }}"
+          $mk = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (!(Test-Path $mk)) {
+            choco install nsis -y --no-progress
+            $mk = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          }
+          if (!(Test-Path $mk)) { $mk = (Get-Command makensis.exe -ErrorAction Stop).Source }
+          & .\windows\installer\build.ps1 -Version $ver -AppExe dist/OpenStudio.exe -OutFile dist/openstudio_installer.exe -Makensis $mk
+          Get-Item dist/openstudio_installer.exe | Select-Object Name, Length
       - uses: actions/upload-artifact@v4
         with:
           name: windows-setup
-          path: dist/OpenStudio-Setup-*-win-x64.exe
+          path: dist/openstudio_installer.exe
           if-no-files-found: error
 
   android:
@@ -153,7 +156,7 @@ jobs:
         run: |
           ls -la artifacts
           for f in \
-            "OpenStudio-Setup-${VERSION}-win-x64.exe" \
+            "openstudio_installer.exe" \
             "OpenStudio-${VERSION}-universal.apk" \
             "OpenStudio-${VERSION}-arm64-v8a.apk" \
             "OpenStudio-${VERSION}-armeabi-v7a.apk"; do
@@ -173,15 +176,17 @@ jobs:
 
             | # | File | Platform |
             |---|---|---|
-            | 1 | `OpenStudio-Setup-${{ needs.version.outputs.version }}-win-x64.exe` | Windows 10/11 x64 installer |
+            | 1 | `openstudio_installer.exe` | Windows 10/11 x64 ? standard setup wizard (no admin needed) |
             | 2 | `OpenStudio-${{ needs.version.outputs.version }}-universal.apk` | Android 7.0+ (arm64-v8a + armeabi-v7a + x86_64) |
             | 3 | `OpenStudio-${{ needs.version.outputs.version }}-arm64-v8a.apk` | Android 7.0+ (ARM64 phones) |
             | 4 | `OpenStudio-${{ needs.version.outputs.version }}-armeabi-v7a.apk` | Android 7.0+ (32-bit ARM devices) |
 
-            Models, ComfyUI and the optional AI Studio runtimes are not bundled — download them inside the app.
-            Open Studio License 1.1 — © themdc (mdc385 · Xoventic). See LICENSE in the repository.
+            The Windows installer is a standard NSIS wizard (Welcome ? License ? Components ? Install folder ? Start Menu ? Install ? Finish). Upgrades keep your downloaded models, runtime and settings.
+
+            Models, ComfyUI and the optional AI Studio helpers are not bundled ? download them inside the app.
+            Open Studio License 1.1 ? ? themdc (mdc385 ? Xoventic). See LICENSE in the repository.
           files: |
-            artifacts/OpenStudio-Setup-${{ needs.version.outputs.version }}-win-x64.exe
+            artifacts/openstudio_installer.exe
             artifacts/OpenStudio-${{ needs.version.outputs.version }}-universal.apk
             artifacts/OpenStudio-${{ needs.version.outputs.version }}-arm64-v8a.apk
             artifacts/OpenStudio-${{ needs.version.outputs.version }}-armeabi-v7a.apk

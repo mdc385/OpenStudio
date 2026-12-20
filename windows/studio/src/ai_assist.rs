@@ -429,6 +429,9 @@ fn load_loras() -> Vec<LoraInfo> {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("safetensors")).unwrap_or(false) {
                 let file = p.file_name().and_then(|x| x.to_str()).unwrap_or("").to_string();
+                if is_anim_lora_file(&file) {
+                    continue; // Wan video LoRA (Animation section) — never an image-model LoRA
+                }
                 if !list.iter().any(|l| l.file.eq_ignore_ascii_case(&file)) {
                     let name = p.file_stem().and_then(|x| x.to_str()).unwrap_or(&file).to_string();
                     list.push(LoraInfo {
@@ -1694,9 +1697,9 @@ fn run_generation(p: &GenParams, out_dir: &PathBuf, print: bool, progress: Optio
     // gets the whole GPU. A model that is still working is never replaced (vram_prepare_switch
     // does nothing while a job is active).
     GEN_CANCEL.store(false, Ordering::SeqCst);
-    vram_prepare_switch(p.model);
+    vram_prepare_switch(VramOwnerKind::Image(p.model));
     // Lock the model for the whole job (prompt planning → candidates → judge) and show its origin (PC / phone).
-    let token = vram_begin(p.model, p.origin);
+    let token = vram_begin(VramOwnerKind::Image(p.model), p.origin);
     let res = run_generation_inner(p, out_dir, print, progress, est);
     vram_end(token);
     res
