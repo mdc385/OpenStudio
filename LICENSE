@@ -1,13 +1,13 @@
 Open Studio License 1.1
 
-Copyright (c) 2026 mdc385 (Xoventic). All rights reserved except as expressly granted below.
+Copyright (c) 2026 themdc (mdc385 · Xoventic). All rights reserved except as expressly granted below.
 
 Project:       Open Studio (OpenStudio) — https://github.com/mdc385/OpenStudio
-Owner:         mdc385 (Xoventic)
-Original author: mdc385 (Xoventic)
+Owner:         themdc (mdc385 · Xoventic)
+Original author: themdc (mdc385 · Xoventic)
 
 This license applies to the original source code, documentation, design, and
-branding of Open Studio created by mdc385 (Xoventic). Third-party components
+branding of Open Studio created by themdc (mdc385 · Xoventic). Third-party components
 included with or used by the project remain under their own licenses (see
 section 4).
 
@@ -19,7 +19,7 @@ section 4).
    private use.
 
 2. RESTRICTIONS
-   You may NOT, without the prior written permission of mdc385 (Xoventic):
+   You may NOT, without the prior written permission of themdc (mdc385 · Xoventic):
    a) sell, resell, license, sublicense, rent, lease, or otherwise commercially
       exploit the source code, the application, or any derivative work;
    b) redistribute, publish, sublicense, or commercially distribute the source
@@ -34,9 +34,9 @@ section 4).
 3. OWNERSHIP AND ATTRIBUTION
    Ownership, copyright, and all intellectual property rights in Open Studio —
    including its original source code, architecture, documentation, visual
-   design, and branding — remain exclusively with mdc385 (Xoventic). Nothing in
+   design, and branding — remain exclusively with themdc (mdc385 · Xoventic). Nothing in
    this license transfers ownership to you.
-   Any permitted reference to the project must credit "mdc385 (Xoventic)" and
+   Any permitted reference to the project must credit "themdc (mdc385 · Xoventic)" and
    link to https://github.com/mdc385/OpenStudio.
 
 4. THIRD-PARTY COMPONENTS
@@ -71,4 +71,4 @@ section 4).
 8. PERMISSION REQUESTS
    Requests for any use not granted by this license (including commercial
    licensing or redistribution permission) must be obtained in writing from
-   mdc385 (Xoventic) via https://github.com/mdc385.
+   themdc (mdc385 · Xoventic) via https://github.com/mdc385.

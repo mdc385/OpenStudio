@@ -179,7 +179,7 @@ jobs:
             | 4 | `OpenStudio-${{ needs.version.outputs.version }}-armeabi-v7a.apk` | Android 7.0+ (32-bit ARM devices) |
 
             Models, ComfyUI and the optional AI Studio runtimes are not bundled — download them inside the app.
-            Open Studio License 1.1 — © mdc385 (Xoventic). See LICENSE in the repository.
+            Open Studio License 1.1 — © themdc (mdc385 · Xoventic). See LICENSE in the repository.
           files: |
             artifacts/OpenStudio-Setup-${{ needs.version.outputs.version }}-win-x64.exe
             artifacts/OpenStudio-${{ needs.version.outputs.version }}-universal.apk

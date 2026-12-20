@@ -1,7 +1,7 @@
 # Third-Party Notices
 
 OpenStudio (the original application code, design, documentation and branding) is owned by
-**mdc385 (Xoventic)** and licensed under the [Open Studio License 1.1](LICENSE).
+**themdc (mdc385 · Xoventic)** and licensed under the [Open Studio License 1.1](LICENSE).
 OpenStudio depends on, includes, or downloads the following third-party components. Each component
 remains the property of its respective authors and is governed by its own license. Nothing in the
 Open Studio License claims ownership over these components.

@@ -1,16 +1,16 @@
-# OpenStudio Mobile for Android — v1.8.0 (100% Rust + tiny JNI bridge)
+# OpenStudio Mobile for Android — v1.8.1 (100% Rust + tiny JNI bridge)
 
 Android client for the **OpenStudio PC** desktop app. Images are generated on the PC's local models
 over Wi‑Fi (LAN only); the phone is the remote front-end and keeps a local library of everything you
-create. Created by **mdc385 (Xoventic)**.
+create. Created by **themdc (mdc385 · Xoventic)**.
 
 ## Files
 - `OpenStudioMobile/` — Rust crate (`libopenstudio_mobile.so`): app in `src/lib.rs`, Android JNI bridge in
   `src/abridge_android.rs` + `android/java/com/openstudio/mobile/Bridge.java`, `MainActivity.java` (NativeActivity subclass: routes Back to Rust), `ApkProvider.java` (secure read-only provider for the in-app update installer), `KeepAliveService.java`, widgets (`Widgets.java`, `QuickWidgetProvider.java`, `RecentWidgetProvider.java`, `WidgetActionActivity.java`)
 - `build_apk.py` — compiles the Java layer with javac + d8 (`classes.dex`), links resources with aapt2, and packages three variants into `dist/android/` (versionCode/versionName are read from `AndroidManifest.xml`):
-  - `OpenStudio-1.8.0-universal.apk` (arm64-v8a + armeabi-v7a + x86_64)
-  - `OpenStudio-1.8.0-arm64-v8a.apk`
-  - `OpenStudio-1.8.0-armeabi-v7a.apk`
+  - `OpenStudio-1.8.1-universal.apk` (arm64-v8a + armeabi-v7a + x86_64)
+  - `OpenStudio-1.8.1-arm64-v8a.apk`
+  - `OpenStudio-1.8.1-armeabi-v7a.apk`
   Environment: `ANDROID_HOME` (SDK), `JAVA_HOME` (JDK 17), optional `OPENSTUDIO_KEYSTORE`.
 
 - `debug.keystore` — local debug signing key (created automatically by `build_apk.py` if missing)
@@ -119,7 +119,7 @@ Two widgets (long-press the home screen → *Widgets* → *OpenStudio*):
 
 ## Install
 1. Keep **OpenStudio on the PC** open (LAN server on port `8765`, discovery UDP `45678`).
-2. Install the APK matching your phone (`OpenStudio-1.8.0-arm64-v8a.apk` for modern phones, `-armeabi-v7a` for 32-bit devices, `-universal` for everything).
+2. Install the APK matching your phone (`OpenStudio-1.8.1-arm64-v8a.apk` for modern phones, `-armeabi-v7a` for 32-bit devices, `-universal` for everything).
 3. Phone and PC on the same Wi‑Fi. Open the app — it finds the PC and connects automatically.
 4. Models shown on the phone are exactly the models installed on the PC (PC → **Runtimes & Models**).
 
@@ -155,4 +155,4 @@ python build_apk.py --only arm64-v8a
 Version sources: `android/AndroidManifest.xml` (`versionCode`, `versionName` read by `build_apk.py`) and `src/lib.rs` (`APP_VERSION`). The release check compares the GitHub release tag (`vX.Y.Z`) with `APP_VERSION`.
 
 ## License
-[Open Studio License 1.1](../LICENSE) — © 2026 mdc385 (Xoventic). Personal non-commercial use only; no selling or redistribution. Third-party components retain their own licenses (see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)).
+[Open Studio License 1.1](../LICENSE) — © 2026 themdc (mdc385 · Xoventic). Personal non-commercial use only; no selling or redistribution. Third-party components retain their own licenses (see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)).

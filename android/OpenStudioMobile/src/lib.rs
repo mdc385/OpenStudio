@@ -71,7 +71,7 @@ include!("prompt_algo.rs");
 const PASSCODE: &str = "385i22722939";
 const DEFAULT_PORT: u16 = 8765;
 const DISCOVERY_PORT: u16 = 45678;
-const APP_VERSION: &str = "1.8.0";
+const APP_VERSION: &str = "1.8.1";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 const DEVELOPER: &str = "Xoventic";
 
@@ -5303,9 +5303,9 @@ fn draw_sidebar(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_top
                 Vec2::splat(32.0),
             );
             let row_rect = if rtl {
-                Rect::from_min_max(row.min, Pos2::new(dot_rect.left(), row.max.y))
-            } else {
                 Rect::from_min_max(Pos2::new(dot_rect.right(), row.min.y), row.max)
+            } else {
+                Rect::from_min_max(row.min, Pos2::new(dot_rect.left(), row.max.y))
             };
             let resp = tap(ui, row_rect, ("sbchat", idx));
             let dresp = tap(ui, dot_rect, ("sbchat_dot", idx));
@@ -6067,7 +6067,7 @@ fn draw_settings_sheet(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, s
                         p.text(
                             Pos2::new(tx, card.center().y + 11.0),
                             tal,
-                            T(&format!("{} {} · {}, {}", tr("Version", "الإصدار"), APP_VERSION, tr("by", "بواسطة"), "mdc385 (Xoventic)")),
+                            T(&format!("{} {} · {}, {}", tr("Version", "الإصدار"), APP_VERSION, tr("by", "بواسطة"), "themdc (mdc385 · Xoventic)")),
                             reg(11.5),
                             c.muted,
                         );
@@ -6171,7 +6171,7 @@ fn draw_about_sheet(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe
         p.rect_filled(ccard, CornerRadius::same(18), c.accent_bg);
         p.rect_stroke(ccard, CornerRadius::same(18), Stroke::new(1.0, c.accent_soft), egui::StrokeKind::Inside);
         p.text(Pos2::new(cx, ccard.top() + 22.0), Align2::CENTER_CENTER, T(tr("CREATED BY", "من إنشاء")), reg(10.5), c.dim);
-        p.text(Pos2::new(cx, ccard.top() + 47.0), Align2::CENTER_CENTER, "mdc385 (Xoventic)", medium(19.0), c.accent);
+        p.text(Pos2::new(cx, ccard.top() + 47.0), Align2::CENTER_CENTER, "themdc (mdc385 · Xoventic)", medium(19.0), c.accent);
         p.text(
             Pos2::new(cx, ccard.top() + 72.0),
             Align2::CENTER_CENTER,
@@ -6184,7 +6184,7 @@ fn draw_about_sheet(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe
         p.text(
             Pos2::new(cx, sheet.bottom() - safe_bottom.min(18.0) - 18.0),
             Align2::CENTER_CENTER,
-            "© 2026 mdc385 (Xoventic) · OpenStudio",
+            "© 2026 themdc (mdc385 · Xoventic) · OpenStudio",
             reg(11.0),
             c.dim,
         );

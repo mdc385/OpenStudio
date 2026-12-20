@@ -26,8 +26,8 @@ include!("ai_assist.rs");
 // ------------------------------------------------------------------ constants
 const COMFY_URL: &str = "http://127.0.0.1:8188";
 /// Version shown in the UI, sent to the phone and compared with the latest GitHub release.
-const APP_VERSION: &str = "1.8.0";
-const APP_AUTHOR: &str = "mdc385 (Xoventic)";
+const APP_VERSION: &str = "1.8.1";
+const APP_AUTHOR: &str = "themdc (mdc385 · Xoventic)";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 
 // ------------------------------------------------------------------ app paths
@@ -3765,8 +3765,8 @@ fn draw_settings(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<Act
                     ui.add_space(8.0);
                     setting_section(ui, tr("ABOUT", "حول"));
                     ui.add_space(2.0);
-                    let about_en = format!("OpenStudio v{APP_VERSION} - 100% Rust (egui / eframe) - Created by mdc385 (Xoventic). Models: Z-Image-Turbo 6B, Illustrious XL v17, Sana-Sprint 0.6B and NoobAI-XL v1.1 (download them in Runtimes & Models). Local LAN server on port 8765 for the Android app. Free to use with credit - see LICENSE.");
-                    let about_ar = format!("OpenStudio v{APP_VERSION} - Rust بالكامل (egui / eframe) - من تطوير mdc385 (Xoventic). النماذج: Z-Image-Turbo 6B و Illustrious XL v17 و Sana-Sprint 0.6B و NoobAI-XL v1.1 (نزّلها من البرامج والنماذج). خادم شبكة محلية على المنفذ 8765 لتطبيق الأندرويد. مجاني للاستخدام مع ذكر المصدر - راجع LICENSE.");
+                    let about_en = format!("OpenStudio v{APP_VERSION} - 100% Rust (egui / eframe) - Created by themdc (mdc385 · Xoventic). Models: Z-Image-Turbo 6B, Illustrious XL v17, Sana-Sprint 0.6B and NoobAI-XL v1.1 (download them in Runtimes & Models). Local LAN server on port 8765 for the Android app. Free to use with credit - see LICENSE.");
+                    let about_ar = format!("OpenStudio v{APP_VERSION} - Rust بالكامل (egui / eframe) - من تطوير themdc (mdc385 · Xoventic). النماذج: Z-Image-Turbo 6B و Illustrious XL v17 و Sana-Sprint 0.6B و NoobAI-XL v1.1 (نزّلها من البرامج والنماذج). خادم شبكة محلية على المنفذ 8765 لتطبيق الأندرويد. مجاني للاستخدام مع ذكر المصدر - راجع LICENSE.");
                     let about = if is_ar() { about_ar } else { about_en };
                     let lines = word_wrap_lines(ui, &about, desc_font.clone(), wrap_w - 8.0);
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(wrap_w, lines.len() as f32 * 17.0 + 4.0), egui::Sense::hover());
