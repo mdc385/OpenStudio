@@ -1,4 +1,4 @@
-# OpenStudio for Windows — v1.9.0
+# OpenStudio for Windows — v1.9.1
 
 Local AI image studio for Windows (Rust · `eframe`/`egui` · 100% native). Generates NSFW-capable anime images locally with ComfyUI (Z-Image-Turbo, Illustrious XL, Sana-Sprint, NoobAI-XL) and NSFW anime **animation clips** with Wan 2.2 Anime NSFW 5B (3.0Pro LoRA).
 
@@ -11,7 +11,7 @@ windows/
 │   ├── src/ai_assist.rs    AI Studio (optional helpers), LoRAs, prompt planning, generation loop
 │   ├── src/anim_assist.rs  Animation section: Wan 2.2 Anime NSFW 5B clips (model files + job + UI)
 │   ├── src/prompt_algo.rs  Prompt history suggestions
-│   ├── build.rs            Windows resources (version 1.9.0.0, icon, company)
+│   ├── build.rs            Windows resources (version 1.9.1.0, icon, company)
 │   └── assets/             Fonts, Lucide icon font, model icons, app icon
 ├── installer/              Standard NSIS setup wizard (replaces the old custom Rust installer)
 │   ├── openstudio_installer.nsi
@@ -29,7 +29,7 @@ cargo build --release --bin OpenStudio
 Copy-Item target\release\OpenStudio.exe ..\..\dist\OpenStudio.exe -Force
 
 cd ..\..
-.\windows\installer\build.ps1 -Version 1.9.0      # needs NSIS 3 (winget install NSIS.NSIS)
+.\windows\installer\build.ps1 -Version 1.9.1      # needs NSIS 3 (winget install NSIS.NSIS)
 # -> dist\openstudio_installer.exe  (standard NSIS wizard, ~6 MB)
 ```
 
@@ -51,7 +51,7 @@ Standard **NSIS Modern UI 2** wizard — the same look and steps as regular Wind
 - While OpenStudio is open, a manual install asks you to close it (or Cancel).
 - **In-app updates:** the app checks GitHub Releases, downloads `openstudio_installer.exe` and runs `openstudio_installer.exe /S /D=<app folder>` — silent install, waits for the app to exit, updates in place and relaunches.
 - **Uninstall** (`uninstall.exe`, also in *Apps & Features*): asks **keep downloaded models, runtime and settings (recommended)** or **remove everything**, removes shortcuts and the registry entry.
-- Installer exe metadata: version 1.9.0, publisher `themdc (mdc385 · Xventic)`… see `openstudio_installer.nsi`.
+- Installer exe metadata: version 1.9.1, publisher `themdc (mdc385 · Xventic)`… see `openstudio_installer.nsi`.
 
 ## What the app installs / stores (app folder)
 
@@ -74,7 +74,7 @@ Generated images: `Pictures\Library`. Animation clips: `Pictures\Library\animati
 
 A dropdown under the VRAM meter pill (not a centered modal): the model really loaded in VRAM (image model, SANA, or Wan Anime 5B; from the PC, the phone, or already in ComfyUI), Stop button for any running job (desktop, phone or animation), live CPU/GPU/RAM/VRAM/disk bars, model fit and model log. Hidden scrollbar, everything scrolls, height never exceeds the window.
 
-## Animation section (new in 1.9.0)
+## Animation section (new in 1.9.1)
 
 Sidebar → **Animation** (under Library). Uses **Wan 2.2 TI2V-5B GGUF Q4_K_M + NSFW Anime 5B 3.0Pro LoRA + UMT5-XXL + Wan 2.2 VAE** (~12.2 GB, downloaded from the page itself into `models\`):
 

@@ -159,10 +159,12 @@ fn anim_frames(secs: u32) -> u32 {
     secs.clamp(2, 5) * 24 + 1
 }
 fn anim_steps(mode: u8) -> u32 {
+    // Wan 2.2 5B + 3.0Pro needs real steps: below ~20 steps it only produces noise/colour mush
+    // (official Wan 2.2 5B template: 20 steps · CFG 5 · UniPC; 3.0Pro author: 40 steps)
     match mode {
-        GEN_FAST => 8,
-        GEN_HIGH => 28,
-        _ => 20,
+        GEN_FAST => 20,
+        GEN_HIGH => 40,
+        _ => 30,
     }
 }
 /// Default Wan 2.2 negative (template) + English quality/anatomy/censorship guards.
@@ -173,9 +175,9 @@ fn anim_negative() -> &'static str {
 fn anim_positive(user: &str, has_image: bool) -> String {
     let mut s = user.trim().trim_end_matches(',').to_string();
     let motion_default = if has_image {
-        "subtle natural motion, breathing softly, hair gently swaying, slight body movement, lively eyes, soft blush, smooth anime animation, high quality, detailed, vivid colors"
+        "the character turns her head toward the camera and smiles, hair gently swaying, natural body movement, breathing softly, the camera slowly pushes in, lively smooth anime animation, high quality, detailed, vivid colors"
     } else {
-        "anime style, gentle natural movement, smooth animation, high quality, detailed, vivid colors"
+        "anime style, turning her head and smiling, waving her hand, hair gently swaying, natural body movement, the camera slowly pushes in, lively smooth animation, high quality, detailed, vivid colors"
     };
     if s.is_empty() {
         s = motion_default.to_string();
@@ -192,8 +194,11 @@ fn anim_positive(user: &str, has_image: bool) -> String {
     }
     if has_image {
         let l2 = s.to_lowercase();
-        if !l2.contains("motion") && !l2.contains("moving") && !l2.contains("move") && !l2.contains("sway") && !l2.contains("animat") {
-            s.push_str(", gentle natural movement, smooth animation");
+        let has_motion_verb = ["turn", "walk", "run", "jump", "wave", "dance", "sway", "nod", "blink", "smile", "raise", "move", "moving", "motion", "camera", "zoom", "push", "pan", "swing", "wind", "hair"].iter().any(|k| l2.contains(k));
+        if !has_motion_verb {
+            s.push_str(", the character moves naturally, turns the head, hair and clothes gently sway, the camera slowly pushes in, lively smooth animation");
+        } else if !l2.contains("smooth animation") {
+            s.push_str(", lively smooth animation, natural movement");
         }
     }
     s
@@ -948,7 +953,7 @@ fn draw_anim_view(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Acti
                             ui.label(mono(T(&format!("{}  ·  {}", tr("last result", "آخر نتيجة"), truncate_chars(&jb.note, 70))), 10.5, c_green()));
                         }
                         ui.add_space(2.0);
-                        ui.label(mono(T(tr("Tip: Fast = 8 steps, Normal = 20, High = 28. The first clip also loads the model (~1–3 min); clips are saved as .webm in Pictures\\Library\\animations.", "ملاحظة: سريع = 8 خطوات، عادي = 20، جودة عالية = 28. أول مقطع يحمّل النموذج أيضًا (~1–3 دقائق)؛ تُحفظ المقاطع بصيغة .webm في Pictures\\Library\\animations.")), 9.5, c_dim()));
+                        ui.label(mono(T(tr("Tip: use English prompts and describe the MOTION (who moves, how, and camera motion). Fast = 20 steps, Normal = 30, High = 40; fewer steps give noise, and picture→video needs 3–5 s + 30+ steps for visible movement. Clips save as .webm in Pictures\\Library\\animations (2–6 min per 2 s clip on this GPU).", "ملاحظة: اكتب الأمر بالإنجليزية وصفًا للحركة (مين بيتحرك وإزاي وحركة الكاميرا). سريع = 20 خطوة، عادي = 30، جودة عالية = 40؛ خطوات أقل بتطلع ضجيج، والصورة ← فيديو محتاجة 3–5 ث + 30 خطوة عشان الحركة تبان. تُحفظ المقاطع .webm في Pictures\\Library\\animations (2–6 دقائق لكل 2 ث على الكارت ده).")), 9.5, c_dim()));
                     });
                     ui.add_space(12.0);
 
