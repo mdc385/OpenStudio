@@ -1,4 +1,4 @@
-# OpenStudio Mobile for Android — v1.9.5 (100% Rust + tiny JNI bridge)
+# OpenStudio Mobile for Android — v1.9.6 (100% Rust + tiny JNI bridge)
 
 Android client for the **OpenStudio PC** desktop app. Images are generated on the PC's local models
 over Wi‑Fi (LAN only); the phone is the remote front-end and keeps a local library of everything you
@@ -8,9 +8,9 @@ create. Created by **themdc (mdc385 · Xoventic)**.
 - `OpenStudioMobile/` — Rust crate (`libopenstudio_mobile.so`): app in `src/lib.rs`, Android JNI bridge in
   `src/abridge_android.rs` + `android/java/com/openstudio/mobile/Bridge.java`, `MainActivity.java` (NativeActivity subclass: routes Back to Rust), `ApkProvider.java` (secure read-only provider for the in-app update installer), `KeepAliveService.java`, widgets (`Widgets.java`, `QuickWidgetProvider.java`, `RecentWidgetProvider.java`, `WidgetActionActivity.java`)
 - `build_apk.py` — compiles the Java layer with javac + d8 (`classes.dex`), links resources with aapt2, and packages three variants into `dist/android/` (versionCode/versionName are read from `AndroidManifest.xml`):
-  - `OpenStudio-1.9.5-universal.apk` (arm64-v8a + armeabi-v7a + x86_64)
-  - `OpenStudio-1.9.5-arm64-v8a.apk`
-  - `OpenStudio-1.9.5-armeabi-v7a.apk`
+  - `OpenStudio-1.9.6-universal.apk` (arm64-v8a + armeabi-v7a + x86_64)
+  - `OpenStudio-1.9.6-arm64-v8a.apk`
+  - `OpenStudio-1.9.6-armeabi-v7a.apk`
   Environment: `ANDROID_HOME` (SDK), `JAVA_HOME` (JDK 17), optional `OPENSTUDIO_KEYSTORE`.
 
 - `debug.keystore` — local debug signing key (created automatically by `build_apk.py` if missing)
@@ -119,7 +119,7 @@ Two widgets (long-press the home screen → *Widgets* → *OpenStudio*):
 
 ## Install
 1. Keep **OpenStudio on the PC** open (LAN server on port `8765`, discovery UDP `45678`).
-2. Install the APK matching your phone (`OpenStudio-1.9.5-arm64-v8a.apk` for modern phones, `-armeabi-v7a` for 32-bit devices, `-universal` for everything).
+2. Install the APK matching your phone (`OpenStudio-1.9.6-arm64-v8a.apk` for modern phones, `-armeabi-v7a` for 32-bit devices, `-universal` for everything).
 3. Phone and PC on the same Wi‑Fi. Open the app — it finds the PC and connects automatically.
 4. Models shown on the phone are exactly the models installed on the PC (PC → **Runtimes & Models**).
 
@@ -128,6 +128,9 @@ Two widgets (long-press the home screen → *Widgets* → *OpenStudio*):
 - `POST /api/generate {code, prompt, model, size}` → `{job}` or `409 {busy:true}` / `503 {error}` (runtime/model missing, servers stopped)
 - `GET /api/job?id=…&code=…`, `GET /api/image?id=…&code=…`, `POST /api/stop {code, id}`
 - UDP `45678`: `OPENSTUDIO_DISCOVER` → `{service:"openstudio", name, port, busy, version}`
+
+## Colisiumos (new in 1.9.6)
+Sidebar -> **Colisiumos**: import existing **NSFW character collections** (Android 18, Chun-Li) straight to the phone from the Danbooru public gallery (`rating:explicit`, full-resolution originals >= 1000 px and >= 250 KB, comics / manga / monochrome / sketch / chibi / lowres / animated skipped, adult-only filter skips loli / shota / child / young / underage tags). Pick **8 / 12 / 20** pictures and press **Import** - files are stored offline in the app's private storage (`colisiumos/<character>/`), shown in a locked gallery (NSFW unlock code 385), with a fullscreen viewer (browse, save to phone Pictures, share, delete) and a progress bar + Stop button. Needs internet for the import only.
 
 ## Rebuild
 ```powershell

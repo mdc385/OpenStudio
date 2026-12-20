@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mdc385/OpenStudio/releases/latest"><img src="https://img.shields.io/badge/release-v1.9.5-ffa94d?style=for-the-badge&logo=github&logoColor=white" alt="Latest release" /></a>
+  <a href="https://github.com/mdc385/OpenStudio/releases/latest"><img src="https://img.shields.io/badge/release-v1.9.6-ffa94d?style=for-the-badge&logo=github&logoColor=white" alt="Latest release" /></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-3b82f6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Android-7.0%2B-3ddc84?style=for-the-badge&logo=android&logoColor=white" alt="Android 7.0+" />
   <img src="https://img.shields.io/badge/Rust-100%25-b7410e?style=for-the-badge&logo=rust&logoColor=white" alt="100% Rust" />
@@ -58,9 +58,9 @@ Get the latest build from **[GitHub Releases](https://github.com/mdc385/OpenStud
 | # | File | Platform | Notes |
 |---|---|---|---|
 | 1 | `openstudio_installer.exe` | Windows 10/11 x64 | Standard setup wizard (NSIS), no admin rights needed |
-| 2 | `OpenStudio-1.9.5-universal.apk` | Android 7.0+ | arm64-v8a + armeabi-v7a + x86_64 |
-| 3 | `OpenStudio-1.9.5-arm64-v8a.apk` | Android 7.0+ | ARM64 phones (smaller) |
-| 4 | `OpenStudio-1.9.5-armeabi-v7a.apk` | Android 7.0+ | 32-bit ARM devices |
+| 2 | `OpenStudio-1.9.6-universal.apk` | Android 7.0+ | arm64-v8a + armeabi-v7a + x86_64 |
+| 3 | `OpenStudio-1.9.6-arm64-v8a.apk` | Android 7.0+ | ARM64 phones (smaller) |
+| 4 | `OpenStudio-1.9.6-armeabi-v7a.apk` | Android 7.0+ | 32-bit ARM devices |
 
 > **Windows installer** — `openstudio_installer.exe` is a standard wizard: Welcome → License agreement → Components (Desktop shortcut) → Install folder → Start Menu folder → Installing → Finish (launch OpenStudio). Upgrades and reinstalls keep your models, runtime and settings; *Apps & Features* / `uninstall.exe` removes it (with a choice to keep or remove downloaded models, runtime and settings).
 
@@ -275,7 +275,7 @@ cargo build --release --bin OpenStudio
 Copy-Item target\release\OpenStudio.exe ..\..\dist\OpenStudio.exe -Force
 
 cd ..\..
-.\windows\installer\build.ps1 -Version 1.9.5      # needs NSIS 3 (winget install NSIS.NSIS / choco install nsis)
+.\windows\installer\build.ps1 -Version 1.9.6      # needs NSIS 3 (winget install NSIS.NSIS / choco install nsis)
 # -> dist\openstudio_installer.exe (standard NSIS wizard, ~6 MB)
 ```
 
@@ -316,6 +316,7 @@ The APKs are signed with the same certificate as previous releases (keystore pro
 
 | Version | Summary |
 |---|---|
+| **v1.9.6** | **Colisiumos on the phone**: the Android app now has the **Colisiumos** section too (sidebar, under Library): import **Android 18** / **Chun-Li** NSFW collections (8 / 12 / 20 pictures) straight to the phone from the Danbooru public gallery (full-resolution originals, comics/manga/animated/low-res skipped, adult-only filter), with locked NSFW tiles (code 385), fullscreen viewer, save to phone Pictures, share, delete and browse; stored offline in the app's private storage. Same quality filter as the Windows 1.9.5 importer. |
 | **v1.9.5** | **Colisiumos high-quality import**: uses the **full-resolution original** files (not the compressed sample), skips comics / manga / monochrome / sketches / animated / under-1000px files and picks the **highest-scored** pictures first; adult-only tag filter unchanged |
 | **v1.9.4** | **Colisiumos** (sidebar, under Animation) — curated NSFW character collections for adults, **Android 18** and **Chun-Li**, imported from the public internet gallery (Danbooru, `rating:explicit`, loli/shota/child/young/underage tags excluded), saved to `Pictures\Library\Colisiumos\<character>\` with gallery, open/delete/open-folder and Stop |
 | **v1.9.3** | First **Colisiumos** draft (locally generated sets — replaced in 1.9.4 by importing existing collections) |
@@ -372,9 +373,9 @@ ComfyUI · PyTorch · diffusers · llama.cpp · egui/eframe · wgpu · IBM Plex 
 | # | الملف | النظام |
 |---|---|---|
 | 1 | `openstudio_installer.exe` | ويندوز 10/11 (64 بت) — مثبّت قياسي (NSIS) بدون صلاحيات مدير |
-| 2 | `OpenStudio-1.9.5-universal.apk` | أندرويد 7.0+ — arm64-v8a + armeabi-v7a + x86_64 |
-| 3 | `OpenStudio-1.9.5-arm64-v8a.apk` | أندرويد 7.0+ — الهواتف الحديثة (64 بت) |
-| 4 | `OpenStudio-1.9.5-armeabi-v7a.apk` | أندرويد 7.0+ — الأجهزة القديمة (32 بت) |
+| 2 | `OpenStudio-1.9.6-universal.apk` | أندرويد 7.0+ — arm64-v8a + armeabi-v7a + x86_64 |
+| 3 | `OpenStudio-1.9.6-arm64-v8a.apk` | أندرويد 7.0+ — الهواتف الحديثة (64 بت) |
+| 4 | `OpenStudio-1.9.6-armeabi-v7a.apk` | أندرويد 7.0+ — الأجهزة القديمة (32 بت) |
 
 > **مثبّت ويندوز:** `openstudio_installer.exe` معالج تثبيت قياسي: مرحبًا ← الترخيص ← المكوّنات (اختصار سطح المكتب) ← مجلد التثبيت ← مجلد قائمة ابدأ ← التثبيت ← إنهاء (تشغيل OpenStudio). التحديث وإعادة التثبيت يحتفظان بالنماذج والبرامج والإعدادات، والإزالة من «التطبيقات والميزات» أو `uninstall.exe` تخيّرك بين الاحتفاظ بكل ذلك أو حذفه.
 

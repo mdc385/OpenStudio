@@ -66,12 +66,13 @@ mod abridge {
 
 // shared prompt-suggestion engine (same file is included by the desktop app)
 include!("prompt_algo.rs");
+include!("col_mobile.rs");
 
 // ------------------------------------------------------------------ constants
 const PASSCODE: &str = "385i22722939";
 const DEFAULT_PORT: u16 = 8765;
 const DISCOVERY_PORT: u16 = 45678;
-const APP_VERSION: &str = "1.9.5";
+const APP_VERSION: &str = "1.9.6";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
 const DEVELOPER: &str = "Xoventic";
 
@@ -981,6 +982,7 @@ enum Ev {
     JobFailed { chat: usize, item: usize, err: String, busy: bool },
     LibSaved { path: PathBuf, item: LibItem },
     Library(Vec<LibItem>),
+    ColItems { slug: String, items: Vec<ColItemM> },
     Update(Result<Option<UpdInfo>, String>),
     UpdateProgress { version: String, done: u64, total: u64 },
     UpdateDownloaded { version: String, path: String },
@@ -1595,6 +1597,17 @@ pub struct MobileApp {
     lib_viewer_t0: f64,
     lib_copied: Option<usize>,
     lib_delete_confirm: Option<usize>,
+    // Colisiumos: imported NSFW character collections stored on the phone
+    col_open: bool,
+    col_char: usize,
+    col_count: u32,
+    col_items: Vec<ColItemM>,
+    col_ready: bool,
+    col_job: Arc<Mutex<ColJobM>>,
+    col_cancel: Arc<AtomicBool>,
+    col_viewer: Option<usize>,
+    col_viewer_t0: f64,
+    col_del_confirm: bool,
     nsfw_unlocked: bool,
     pin_open: bool,
     pin_code: String,
@@ -1765,6 +1778,16 @@ impl MobileApp {
             lib_viewer_t0: -10.0,
             lib_copied: None,
             lib_delete_confirm: None,
+            col_open: false,
+            col_char: 0,
+            col_count: 8,
+            col_items: Vec::new(),
+            col_ready: false,
+            col_job: Arc::new(Mutex::new(ColJobM::default())),
+            col_cancel: Arc::new(AtomicBool::new(false)),
+            col_viewer: None,
+            col_viewer_t0: -10.0,
+            col_del_confirm: false,
             nsfw_unlocked: false,
             pin_open: false,
             pin_code: String::new(),
@@ -1997,6 +2020,8 @@ impl MobileApp {
             "voice" => {
                 self.library_open = false;
                 self.lib_viewer = None;
+                self.col_open = false;
+                self.col_viewer = None;
                 self.sidebar_open = false;
                 self.sheet = SheetKind::None;
                 self.close_ime();
@@ -2006,6 +2031,8 @@ impl MobileApp {
             }
             "library" => {
                 self.library_open = true;
+                self.col_open = false;
+                self.col_viewer = None;
                 self.lib_viewer = None;
                 self.lib_delete_confirm = None;
                 self.lib_copied = None;
@@ -2040,6 +2067,12 @@ impl MobileApp {
         } else if self.lib_viewer.is_some() {
             self.lib_viewer = None;
             self.lib_delete_confirm = None;
+        } else if self.col_viewer.is_some() {
+            self.col_viewer = None;
+            self.col_del_confirm = false;
+        } else if self.col_open {
+            self.col_open = false;
+            self.col_del_confirm = false;
         } else if self.library_open {
             self.library_open = false;
             self.lib_delete_confirm = None;
@@ -2407,6 +2440,7 @@ impl MobileApp {
     /// one, otherwise create a new one.
     fn new_chat(&mut self) {
         let cur_empty = !self.library_open
+            && !self.col_open
             && self.viewer.is_none()
             && self.lib_viewer.is_none()
             && self.chats.get(self.active).map(|c| c.items.is_empty()).unwrap_or(false);
@@ -2421,6 +2455,9 @@ impl MobileApp {
         self.library_open = false;
         self.lib_viewer = None;
         self.lib_delete_confirm = None;
+        self.col_open = false;
+        self.col_viewer = None;
+        self.col_del_confirm = false;
         self.sidebar_open = false;
         self.sheet = SheetKind::None;
         self.viewer = None;
@@ -2671,6 +2708,19 @@ impl MobileApp {
                     self.lib_tex_used.retain(|k, _| kept.contains(k));
                     self.lib_items = items;
                     self.lib_ready = true;
+                }
+                Ev::ColItems { slug, items } => {
+                    let cur_slug = COL_CHARS[self.col_char.min(COL_CHARS.len() - 1)].0;
+                    if cur_slug == slug {
+                        self.col_items = items;
+                        self.col_ready = true;
+                        if let Some(v) = self.col_viewer {
+                            if v >= self.col_items.len() {
+                                self.col_viewer = None;
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
                 }
                 Ev::Update(res) => {
                     self.upd_checking = false;
@@ -3749,6 +3799,8 @@ fn handle_field_gestures(
         || app.sidebar_open
         || app.viewer.is_some()
         || app.lib_viewer.is_some()
+        || app.col_viewer.is_some()
+        || app.col_open
         || app.pin_open
         || app.chat_menu.is_some()
         || app.library_open
@@ -4706,7 +4758,9 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
         app.sidebar_open = true;
         app.close_ime();
     }
-    let top_title = if app.library_open {
+    let top_title = if app.col_open {
+        T(tr("Colisiumos", "كوليسيوموس"))
+    } else if app.library_open {
         T(tr("Library", "المكتبة"))
     } else {
         let tt = app.chats.get(app.active).map(|c| c.title.clone()).unwrap_or_default();
@@ -4722,6 +4776,10 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
         app.new_chat();
     }
 
+    if app.col_open {
+        draw_col(app, ui, screen, top + topbar_h + 2.0, safe_bottom, t);
+        return;
+    }
     if app.library_open {
         draw_library(app, ui, screen, top + topbar_h + 2.0, safe_bottom, t);
         return;
@@ -4815,6 +4873,7 @@ fn draw_main(app: &mut MobileApp, ui: &mut egui::Ui, screen: Rect, safe_top: f32
             && !app.sidebar_open
             && app.viewer.is_none()
             && app.lib_viewer.is_none()
+            && app.col_viewer.is_none()
             && !app.pin_open
             && app.chat_menu.is_none()
         {
@@ -5279,8 +5338,36 @@ fn draw_sidebar(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_top
             app.close_ime();
             app.refresh_library_async();
         }
+        // Colisiumos row (imported NSFW character collections)
+        let col_rect = Rect::from_min_size(Pos2::new(lx, origin.y + safe_top + 152.0), Vec2::new(inner_w, 44.0));
+        let cresp = tap(ui, col_rect, "sb_col");
+        let cactive = app.col_open;
+        if cactive {
+            p.rect_filled(col_rect, CornerRadius::same(12), c.sidebar_active);
+        } else if cresp.hovered() {
+            p.rect_filled(col_rect, CornerRadius::same(12), c.surf);
+        }
+        let ccol = if cactive { c.text } else { c.muted };
+        let cico = if cactive { c.accent } else { ccol };
+        let col_running = app.col_job.lock().map(|j| j.running).unwrap_or(false);
+        if rtl {
+            paint_icon(&p, Pos2::new(col_rect.right() - 18.0, col_rect.center().y), IC_SPARKLES, 16.0, cico);
+            p.text(Pos2::new(col_rect.right() - 36.0, col_rect.center().y), Align2::RIGHT_CENTER, T(tr("Colisiumos", "كوليسيوموس")), medium(15.0), ccol);
+            if col_running {
+                p.circle_filled(Pos2::new(col_rect.left() + 14.0, col_rect.center().y), 3.5, c.amber);
+            }
+        } else {
+            paint_icon(&p, Pos2::new(col_rect.left() + 18.0, col_rect.center().y), IC_SPARKLES, 16.0, cico);
+            p.text(Pos2::new(col_rect.left() + 36.0, col_rect.center().y), Align2::LEFT_CENTER, T(tr("Colisiumos", "كوليسيوموس")), medium(15.0), ccol);
+            if col_running {
+                p.circle_filled(Pos2::new(col_rect.right() - 14.0, col_rect.center().y), 3.5, c.amber);
+            }
+        }
+        if cresp.clicked() {
+            app.open_colisiumos(ctx);
+        }
         // chat list
-        let list_top = origin.y + safe_top + 170.0;
+        let list_top = origin.y + safe_top + 218.0;
         if rtl {
             p.text(Pos2::new(rx - 2.0, list_top), Align2::RIGHT_CENTER, T(tr("Chats", "المحادثات")), reg(12.5), c.dim);
         } else {
@@ -5309,7 +5396,7 @@ fn draw_sidebar(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_top
             };
             let resp = tap(ui, row_rect, ("sbchat", idx));
             let dresp = tap(ui, dot_rect, ("sbchat_dot", idx));
-            let active = idx == app.active && !app.library_open;
+            let active = idx == app.active && !app.library_open && !app.col_open;
             let menu_open = app.chat_menu == Some(idx);
             if active {
                 p.rect_filled(row, CornerRadius::same(12), c.sidebar_active);
@@ -5422,6 +5509,9 @@ fn draw_sidebar(app: &mut MobileApp, ctx: &egui::Context, screen: Rect, safe_top
             app.library_open = false;
             app.lib_viewer = None;
             app.lib_delete_confirm = None;
+            app.col_open = false;
+            app.col_viewer = None;
+            app.col_del_confirm = false;
             app.sheet = SheetKind::None;
             app.chat_menu = None;
             app.chat_menu_confirm = false;
@@ -7350,6 +7440,7 @@ impl eframe::App for MobileApp {
         draw_sidebar(self, ctx, screen, safe_top, safe_bottom);
         draw_viewer(self, ctx, screen);
         draw_lib_viewer(self, ctx, screen);
+        draw_col_viewer(self, ctx, screen);
         draw_sheet(self, ctx, screen, safe_bottom, kb_lift);
         draw_pin_overlay(self, ctx, screen);
         draw_rename_dialog(self, ctx, screen, kb_lift);
