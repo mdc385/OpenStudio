@@ -12,7 +12,7 @@ use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -29,6 +29,45 @@ const COMFY_URL: &str = "http://127.0.0.1:8188";
 const APP_VERSION: &str = "1.8.1";
 const APP_AUTHOR: &str = "themdc (mdc385 · Xoventic)";
 const GITHUB_REPO: &str = "mdc385/OpenStudio";
+
+// ------------------------------------------------------------------ generation speed / quality presets
+/// Fast = fewest steps, single take, no helper models. Normal = balanced steps, single take, no helpers.
+/// High = more steps + optional helpers (director / research / best-of-3 judge) when installed & enabled.
+const GEN_FAST: u8 = 0;
+const GEN_NORMAL: u8 = 1;
+const GEN_HIGH: u8 = 2;
+static GEN_MODE: AtomicU8 = AtomicU8::new(GEN_NORMAL);
+fn gen_mode_label(mode: u8) -> &'static str {
+    match mode {
+        GEN_FAST => tr("Fast", "سريع"),
+        GEN_HIGH => tr("High quality", "جودة عالية"),
+        _ => tr("Normal", "عادي"),
+    }
+}
+fn gen_mode_short(mode: u8) -> &'static str {
+    match mode {
+        GEN_FAST => "fast",
+        GEN_HIGH => "high",
+        _ => "normal",
+    }
+}
+/// KSampler steps per model and speed preset (also drives the ETA / step readout).
+fn gen_steps(model: ModelKind, mode: u8) -> u32 {
+    match model {
+        ModelKind::ZImage => 8,
+        ModelKind::SanaSprint => 2,
+        ModelKind::NoobAI => match mode {
+            GEN_FAST => 14,
+            GEN_HIGH => 30,
+            _ => 22,
+        },
+        ModelKind::Illustrious => match mode {
+            GEN_FAST => 14,
+            GEN_HIGH => 28,
+            _ => 20,
+        },
+    }
+}
 
 // ------------------------------------------------------------------ app paths
 // Everything is resolved from the folder that holds OpenStudio.exe, so the exact same binary runs
@@ -97,9 +136,282 @@ fn sana_log_path() -> PathBuf {
 const MOBILE_PORT: u16 = 8765;
 const DISCOVERY_PORT: u16 = 45678;
 const ACCESS_CODE: &str = "385i22722939";
+/// LAN link port; `OPENSTUDIO_MOBILE_PORT` only overrides it for dev / self-tests.
+fn mobile_port() -> u16 {
+    static PORT: OnceLock<u16> = OnceLock::new();
+    *PORT.get_or_init(|| std::env::var("OPENSTUDIO_MOBILE_PORT").ok().and_then(|s| s.parse::<u16>().ok()).unwrap_or(MOBILE_PORT))
+}
 
 /// true while any generation (desktop UI or phone request) is running
 static ACTIVE_GEN: AtomicBool = AtomicBool::new(false);
+/// set by the Stop button (desktop job, phone job, or the Model & System card) — long-running
+/// orchestration steps poll it and bail out with "stopped"; cleared when the next job begins.
+static GEN_CANCEL: AtomicBool = AtomicBool::new(false);
+
+// ------------------------------------------------------------------ live VRAM model (PC + phone)
+/// Who loaded / is using the model that occupies the GPU right now.
+const VRAM_BY_PC: u8 = 1;
+const VRAM_BY_PHONE: u8 = 2;
+const VRAM_BY_COMFY: u8 = 3; // already loaded in ComfyUI (previous session / direct use)
+
+/// Single source of truth for "which model is loaded in VRAM" and "is it working right now".
+/// Every generation (desktop UI, phone request, self-test) marks itself active for its whole run
+/// (planning → sampling → judging), so the UI can show the real model and lock model switching
+/// until the current one has finished its work.
+#[derive(Clone, Default)]
+struct VramNow {
+    /// model actually resident in GPU memory (ComfyUI cache or the SANA worker); None = nothing loaded
+    resident: Option<ModelKind>,
+    /// who loaded it (VRAM_BY_*)
+    origin: u8,
+    /// unix millis when it became resident
+    since: u64,
+    /// a generation is running right now with this model: no other model may load meanwhile
+    active: Option<ModelKind>,
+    active_origin: u8,
+    /// unix millis when the running generation started
+    active_since: u64,
+    /// job token of the active generation (late results of stopped jobs must not unlock a new job)
+    active_token: u64,
+    /// while active: the requested model is not resident yet (still loading into the GPU)
+    loading: bool,
+}
+static VRAM_NOW: OnceLock<Mutex<VramNow>> = OnceLock::new();
+static VRAM_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+fn vram_now() -> &'static Mutex<VramNow> {
+    VRAM_NOW.get_or_init(|| Mutex::new(VramNow::default()))
+}
+fn vram_snapshot() -> VramNow {
+    vram_now().lock().map(|v| v.clone()).unwrap_or_default()
+}
+/// The model + requester of the generation running right now (the model lock).
+fn vram_active() -> Option<(ModelKind, u8)> {
+    let v = vram_snapshot();
+    v.active.map(|m| (m, v.active_origin))
+}
+/// True while any work is running, whether started on the PC or on the phone.
+fn gen_busy_any() -> bool {
+    ACTIVE_GEN.load(Ordering::SeqCst) || vram_active().is_some()
+}
+/// A generation begins: lock its model for the whole job. Returns the job token for `vram_end`.
+fn vram_begin(kind: ModelKind, origin: u8) -> u64 {
+    let token = VRAM_TOKEN_SEQ.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut v) = vram_now().lock() {
+        v.active = Some(kind);
+        v.active_origin = origin;
+        v.active_since = now_millis() as u64;
+        v.active_token = token;
+        v.loading = v.resident != Some(kind);
+    }
+    token
+}
+/// The model is actually being loaded / used on the GPU (ComfyUI prompt queued, SANA worker ready).
+fn vram_resident(kind: ModelKind, origin: u8) {
+    if let Ok(mut v) = vram_now().lock() {
+        let changed = v.resident != Some(kind) || v.origin != origin;
+        v.resident = Some(kind);
+        v.origin = origin;
+        if changed || v.since == 0 {
+            v.since = now_millis() as u64;
+        }
+        v.loading = false;
+    }
+}
+/// The generation finished (success, error or stop): unlock the model. It stays marked as
+/// resident until ComfyUI/SANA frees it or a different model replaces it.
+fn vram_end(token: u64) {
+    if let Ok(mut v) = vram_now().lock() {
+        if v.active_token == token {
+            v.active = None;
+            v.active_origin = 0;
+            v.active_since = 0;
+            v.active_token = 0;
+            v.loading = false;
+        }
+    }
+}
+/// `/free` was sent to ComfyUI: its cached model(s) are no longer in VRAM.
+fn vram_comfy_freed() {
+    if let Ok(mut v) = vram_now().lock() {
+        if v.resident != Some(ModelKind::SanaSprint) {
+            v.resident = None;
+            v.origin = 0;
+            v.since = 0;
+        }
+    }
+}
+/// ComfyUI went offline: whatever it had cached is gone (the SANA worker is independent).
+fn vram_comfy_down() {
+    if let Ok(mut v) = vram_now().lock() {
+        if v.resident != Some(ModelKind::SanaSprint) && v.active.is_none() {
+            v.resident = None;
+            v.origin = 0;
+            v.since = 0;
+        }
+    }
+}
+fn vram_clear() {
+    if let Ok(mut v) = vram_now().lock() {
+        *v = VramNow::default();
+    }
+}
+/// Stop the SANA-Sprint worker so the VRAM it holds is released before another model loads.
+fn stop_sana_worker() {
+    SANA_READY.store(false, Ordering::SeqCst);
+    let a = ureq::AgentBuilder::new().timeout(Duration::from_millis(800)).build();
+    let _ = a.post(&format!("{SANA_URL}/shutdown")).send_string("{}");
+    if let Some(slot) = SANA_SPAWNED_AT.get() {
+        if let Ok(mut s) = slot.lock() {
+            *s = None;
+        }
+    }
+    // wait (max ~2.5s) until the worker exits and releases the GPU
+    let probe = ureq::AgentBuilder::new().timeout(Duration::from_millis(300)).build();
+    for _ in 0..24 {
+        if probe.get(&format!("{SANA_URL}/health")).call().is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(110));
+    }
+    if let Ok(mut v) = vram_now().lock() {
+        if v.resident == Some(ModelKind::SanaSprint) {
+            v.resident = None;
+            v.origin = 0;
+            v.since = 0;
+        }
+    }
+}
+/// Before a generation with `next` starts: if a different model is sitting idle in VRAM, free
+/// it first (the SANA worker is shut down, ComfyUI's cached model is unloaded) so the new model
+/// gets the whole GPU. Nothing happens while another job is still running: callers gate that.
+fn vram_prepare_switch(next: ModelKind) {
+    let v = vram_snapshot();
+    if v.active.is_some() {
+        return;
+    }
+    let Some(prev) = v.resident else { return };
+    if prev == next {
+        return;
+    }
+    if prev == ModelKind::SanaSprint {
+        stop_sana_worker();
+    } else if next != ModelKind::SanaSprint {
+        // ComfyUI unloads its cached checkpoint from VRAM before the new one is requested.
+        // free_memory stays false: keeping the host-RAM copy makes switching back much faster.
+        let a = ureq::AgentBuilder::new().timeout(Duration::from_millis(1500)).build();
+        let _ = a.post(&format!("{COMFY_URL}/free")).send_json(json!({"unload_models": true, "free_memory": false}));
+        vram_comfy_freed();
+        thread::sleep(Duration::from_millis(250));
+    }
+    // next == SanaSprint from a ComfyUI model: run_generation_sana sends /free itself before loading SANA
+}
+
+// ---- ComfyUI log probe: picks up models ComfyUI already holds (previous app session / direct use) ----
+#[derive(Default)]
+struct ComfyLogProbe {
+    primed: bool,
+    /// timestamp ("t") of the newest ComfyUI log entry we already saw (restart = it goes backwards)
+    last_t: String,
+    /// timestamp of the newest model-load line we already accounted for
+    seen_load_t: String,
+}
+static COMFY_LOG_PROBE: OnceLock<Mutex<ComfyLogProbe>> = OnceLock::new();
+
+/// Main model file of `kind` referenced by a ComfyUI log line ("Model storage policy: ? paths=[?]").
+fn comfy_log_model_of(msg: &str) -> Option<ModelKind> {
+    if !msg.contains("Model storage policy") {
+        return None;
+    }
+    for kind in [ModelKind::ZImage, ModelKind::Illustrious, ModelKind::SanaSprint, ModelKind::NoobAI] {
+        for sp in model_specs(kind) {
+            if !(sp.rel.starts_with("checkpoints/") || sp.rel.starts_with("diffusion_models/")) {
+                continue;
+            }
+            let fname = sp.rel.rsplit('/').next().unwrap_or("");
+            if !fname.is_empty() && msg.contains(fname) {
+                return Some(kind);
+            }
+        }
+    }
+    None
+}
+
+/// Apply a model load seen in ComfyUI's log. `legacy` is the first-contact / restart case where
+/// whatever ComfyUI holds becomes the shown owner. In-app jobs (active or already attributed to
+/// the PC / phone) are never overwritten.
+fn comfy_log_apply_model(kind: ModelKind, legacy: bool) {
+    let Ok(mut st) = vram_now().lock() else { return };
+    if st.active.is_some() {
+        return;
+    }
+    if st.resident == Some(kind) && !legacy {
+        return; // our own load (already attributed to PC / phone) or same model
+    }
+    // a SANA worker that is still alive keeps owning its own VRAM note
+    if st.resident == Some(ModelKind::SanaSprint) && sana_health().is_some() {
+        return;
+    }
+    st.resident = Some(kind);
+    st.origin = VRAM_BY_COMFY;
+    st.since = now_millis() as u64;
+}
+
+/// Runs on the background comfy-manager thread (never the UI thread). Keeps the VRAM owner
+/// honest even when ComfyUI already had a model loaded before this app started, or when a model
+/// is loaded outside OpenStudio. In-app jobs keep their own PC / phone attribution.
+fn vram_probe_comfy_log() {
+    let a = ureq::AgentBuilder::new().timeout(Duration::from_millis(900)).build();
+    let Ok(resp) = a.get(&format!("{COMFY_URL}/internal/logs/raw")).call() else { return };
+    let Ok(v) = resp.into_json::<serde_json::Value>() else { return };
+    let Some(entries) = v.get("entries").and_then(|e| e.as_array()) else { return };
+    let Some(last) = entries.last() else { return };
+    let last_t_new = last.get("t").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if last_t_new.is_empty() {
+        return;
+    }
+    // every model-load line in the current log window, in order (ComfyUI keeps the last ~300 lines)
+    let mut loads: Vec<(String, ModelKind)> = Vec::new();
+    for e in entries {
+        let raw = e.get("m").and_then(|x| x.as_str()).unwrap_or("");
+        if let Some(k) = comfy_log_model_of(raw) {
+            let t = e.get("t").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            if !t.is_empty() {
+                loads.push((t, k));
+            }
+        }
+    }
+    let probe = COMFY_LOG_PROBE.get_or_init(|| Mutex::new(ComfyLogProbe::default()));
+    let Ok(mut p) = probe.lock() else { return };
+    // ISO timestamps sort chronologically: going backwards means ComfyUI was restarted
+    let restarted = p.primed && last_t_new.as_str() < p.last_t.as_str();
+    if restarted {
+        vram_comfy_down();
+        p.primed = false;
+        p.seen_load_t.clear();
+    }
+    if !p.primed {
+        // first contact with this ComfyUI process: adopt whatever it already has loaded
+        p.primed = true;
+        p.last_t = last_t_new;
+        if let Some((t, k)) = loads.last() {
+            p.seen_load_t = t.clone();
+            comfy_log_apply_model(*k, true);
+        }
+        return;
+    }
+    p.last_t = last_t_new;
+    let mut newest: Option<(String, ModelKind)> = None;
+    for (t, k) in &loads {
+        if *t > p.seen_load_t {
+            newest = Some((t.clone(), *k));
+        }
+    }
+    if let Some((t, k)) = newest {
+        p.seen_load_t = t;
+        comfy_log_apply_model(k, false);
+    }
+}
+
 static MOBILE_SERVER_OK: AtomicBool = AtomicBool::new(false);
 /// set when the user shuts the servers down: comfy_manager stops (re)spawning ComfyUI
 static STOP_SERVERS: AtomicBool = AtomicBool::new(false);
@@ -151,6 +463,7 @@ fn stop_comfy_server() {
             .stderr(Stdio::null())
             .status();
     }
+    vram_clear();
 }
 /// mode 1 = stop servers & free GPU only; mode 2 = stop everything, free GPU and power off Windows.
 fn power_action(mode: u8) {
@@ -172,11 +485,11 @@ fn power_action(mode: u8) {
 }
 
 
-const ILLUS_NEG: &str = "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, low score, bad score, average score, signature, watermark, username, blurry, jpeg artifacts, multiple views";
-// NoobAI-XL 1.1: quality prefix + quality/censor negative (the model's official negative excludes
-// NSFW/furry tags, so this one only removes artifacts/censorship to keep anime + cartoon + NSFW free).
-const NOOB_PREFIX: &str = "masterpiece, best quality, newest, absurdres, highres, ";
-const NOOB_NEG: &str = "worst quality, old, early, low quality, lowres, signature, username, logo, bad hands, mutated hands, ambiguous form, extra digits, fewer digits, extra limbs, missing limbs, watermark, text, error, cropped, jpeg artifacts, overly saturated, censored, mosaic censoring, bar censor";
+const ILLUS_NEG: &str = "lowres, bad anatomy, bad proportions, bad hands, deformed, disfigured, malformed limbs, extra limbs, missing limbs, fused fingers, too many fingers, long neck, duplicate, multiple views, text, error, cropped, worst quality, low quality, low score, bad score, average score, signature, watermark, username, logo, blurry, jpeg artifacts, censored, mosaic censoring, bar censor";
+// NoobAI-XL 1.1: quality prefix + anatomy/censor negative (keeps anime + cartoon + NSFW free, while
+// cleaning the usual SDXL anatomy artifacts and pushing away the censored look).
+const NOOB_PREFIX: &str = "masterpiece, best quality, newest, absurdres, highres, ultra-detailed, ";
+const NOOB_NEG: &str = "worst quality, old, early, low quality, lowres, bad anatomy, bad proportions, bad hands, mutated hands, deformed, disfigured, malformed limbs, ambiguous form, extra digits, fewer digits, extra limbs, missing limbs, fused fingers, too many fingers, long neck, duplicate, signature, username, logo, watermark, text, error, cropped, jpeg artifacts, overly saturated, blurry, censored, mosaic censoring, bar censor";
 const SIZES: [(&str, (u32, u32)); 3] = [("1:1", (1024, 1024)), ("16:9", (1344, 768)), ("9:16", (768, 1344))];
 
 
@@ -326,9 +639,10 @@ fn trunc_vis_os(ui: &egui::Ui, raw: &str, font: &FontId, col: Color32, max_w: f3
     }
     "\u{2026}".to_string()
 }
-fn load_ui_prefs() -> (bool, bool) {
+fn load_ui_prefs() -> (bool, bool, u8) {
     let mut light = false;
     let mut arabic = false;
+    let mut mode = GEN_NORMAL;
     if let Ok(txt) = std::fs::read_to_string(ui_prefs_path()) {
         for line in txt.lines() {
             if let Some((k, v)) = line.split_once('=') {
@@ -336,15 +650,16 @@ fn load_ui_prefs() -> (bool, bool) {
                 match k.trim() {
                     "light" => light = on,
                     "arabic" => arabic = on,
+                    "mode" => mode = v.trim().parse::<u8>().unwrap_or(GEN_NORMAL).min(GEN_HIGH),
                     _ => {}
                 }
             }
         }
     }
-    (light, arabic)
+    (light, arabic, mode)
 }
 fn save_ui_prefs() {
-    let _ = std::fs::write(ui_prefs_path(), format!("light={}\narabic={}\n", if is_light() { 1 } else { 0 }, if is_ar() { 1 } else { 0 }));
+    let _ = std::fs::write(ui_prefs_path(), format!("light={}\narabic={}\nmode={}\n", if is_light() { 1 } else { 0 }, if is_ar() { 1 } else { 0 }, GEN_MODE.load(Ordering::Relaxed)));
 }
 
 // ------------------------------------------------------------------ prompt history + smart suggestions
@@ -608,6 +923,10 @@ const IC_REFRESH: &str = "\u{e145}";
 const IC_SQUARE: &str = "\u{e167}";
 const IC_MSGSQ: &str = "\u{e117}";
 const IC_CPU: &str = "\u{e0a9}";
+const IC_MONITOR: &str = "\u{e11d}";
+const IC_SMARTPHONE: &str = "\u{e163}";
+const IC_MEMORY_STICK: &str = "\u{e445}";
+const IC_GAUGE: &str = "\u{e1bf}";
 const IC_COMMAND: &str = "\u{e09a}";
 const IC_LOADER: &str = "\u{e10a}";
 const IC_WAND: &str = "\u{e357}";
@@ -757,11 +1076,15 @@ struct GenParams {
     loras: Vec<LoraRef>,
     quality: bool,
     user_prompt: String,
+    /// who started this job: VRAM_BY_PC (desktop UI / self-test) or VRAM_BY_PHONE (remote app)
+    origin: u8,
+    /// GEN_FAST / GEN_NORMAL / GEN_HIGH (see the prompt-bar selector)
+    mode: u8,
 }
 impl GenParams {
     fn new(prompt: String, model: ModelKind, width: u32, height: u32, seed: u64) -> Self {
         let user_prompt = prompt.clone();
-        GenParams { prompt, model, width, height, seed, negative: String::new(), base_image: None, mask_image: None, denoise: 1.0, loras: Vec::new(), quality: load_ai_settings().quality, user_prompt }
+        GenParams { prompt, model, width, height, seed, negative: String::new(), base_image: None, mask_image: None, denoise: 1.0, loras: Vec::new(), quality: false, user_prompt, origin: VRAM_BY_PC, mode: GEN_NORMAL }
     }
 }
 
@@ -846,8 +1169,18 @@ enum Cmd {
 enum Action {
     Submit,
     Stop,
+    /// Stop whatever is generating right now — desktop job or phone job (from the Model & System card).
+    StopAny,
     SelectModel(ModelKind),
     SizePreset(usize),
+    /// Prompt-bar speed / quality preset (GEN_FAST / GEN_NORMAL / GEN_HIGH).
+    SelectGenMode(u8),
+    // LoRA popover (download + inject)
+    LoraClose,
+    LoraSetEnabled(String, bool),
+    LoraSetStrength(String, f32),
+    LoraRemove(String),
+    LoraDownload { url: String, triggers: String, strength: f32 },
     Regenerate(usize, usize), // sid, idx
     OpenFolder(String),
     ClearSession(usize),
@@ -890,6 +1223,14 @@ enum Action {
 struct StudioApp {
     model: ModelKind,
     size_idx: usize,
+    /// prompt-bar speed / quality preset (GEN_FAST / GEN_NORMAL / GEN_HIGH)
+    gen_mode: u8,
+    /// LoRA manager popover in the prompt bar (download + inject into prompts)
+    lora_open: bool,
+    lora_anchor: Rect,
+    lora_url: String,
+    lora_triggers: String,
+    lora_strength: String,
     input: String,
 
     workspaces: Vec<Workspace>,
@@ -959,6 +1300,8 @@ struct StudioApp {
     rename_focus: bool,
     suggestions: Vec<String>,
     gpu_open: bool,
+    /// on-screen rect of the top-bar VRAM meter pill: the Model & System dropdown anchors under it
+    gpu_anchor: Rect,
     mgr_open: bool,
     ai_open: bool,
     started_at: Instant,
@@ -978,9 +1321,10 @@ impl StudioApp {
             thread::sleep(Duration::from_secs(3));
             spawn_update_check();
         });
-        let (ui_light, ui_arabic) = load_ui_prefs();
+        let (ui_light, ui_arabic, ui_mode) = load_ui_prefs();
         LIGHT.store(ui_light, Ordering::Relaxed);
         ARABIC.store(ui_arabic, Ordering::Relaxed);
+        GEN_MODE.store(ui_mode, Ordering::Relaxed);
         style(&ctx);
         let (tx, rx) = mpsc::channel::<UiEvent>();
         {
@@ -999,6 +1343,12 @@ impl StudioApp {
         let mut app = Self {
             model: first_installed_model().unwrap_or(ModelKind::ZImage),
             size_idx: 0,
+            gen_mode: ui_mode,
+            lora_open: false,
+            lora_anchor: Rect::NOTHING,
+            lora_url: String::new(),
+            lora_triggers: String::new(),
+            lora_strength: "0.85".into(),
             input: String::new(),
             workspaces: Vec::new(),
             active_ws: 0,
@@ -1064,6 +1414,7 @@ impl StudioApp {
             rename_focus: false,
             suggestions: Vec::new(),
             gpu_open: false,
+            gpu_anchor: Rect::NOTHING,
             mgr_open: std::env::args().any(|a| a == "--open-mgr") || !runtime_present() || installed_count() == 0,
     ai_open: std::env::args().any(|a| a == "--open-ai"),
             started_at: Instant::now(),
@@ -1364,10 +1715,48 @@ impl StudioApp {
         }
     }
 
+    /// Stop the desktop generation: interrupt ComfyUI / SANA, unlock the Create button and mark the
+    /// pending message as stopped (the worker thread sees GEN_CANCEL and returns "stopped").
+    fn stop_pc_generation(&mut self) {
+        GEN_CANCEL.store(true, Ordering::SeqCst);
+        thread::spawn(|| {
+            let _ = ureq::post(&format!("{COMFY_URL}/interrupt")).call();
+        });
+        // SANA-Sprint has its own worker without an interrupt endpoint: stop it so the job ends
+        if vram_active().map(|(m, _)| m == ModelKind::SanaSprint).unwrap_or(false) {
+            thread::spawn(stop_sana_worker);
+        }
+        self.busy = false;
+        ACTIVE_GEN.store(false, Ordering::SeqCst);
+        if let Some(sid) = self.active_sid() {
+            if let Some(sess) = self.sessions.get_mut(&sid) {
+                if let Some(ChatItem::Asst(m)) = sess.items.last_mut() {
+                    if matches!(m.state, AsstState::Pending { .. }) {
+                        m.state = AsstState::Stopped;
+                    }
+                }
+            }
+            self.write_session(sid);
+        }
+        log_model_event(ms("generation stopped", "تم إيقاف التوليد"));
+        self.toast(ms("generation stopped", "تم إيقاف التوليد"));
+    }
+
     fn submit(&mut self, ctx: &egui::Context) {
         if !model_present(self.model) {
             self.mgr_open = true;
             self.toast(ms("This model is not downloaded yet — use Runtimes & Models to install it", "هذا النموذج غير منزّل بعد — استخدم البرامج والنماذج لتثبيته"));
+            return;
+        }
+        // one model owns the GPU at a time: never start another model while one is still working
+        if let Some((m, by)) = vram_active() {
+            if by == VRAM_BY_PHONE {
+                self.toast(T(&format!("{} is still generating on your phone — wait for it to finish", m.short())));
+            } else if m != self.model {
+                self.toast(T(&format!("{} is still generating — wait for it to finish before loading another model", m.short())));
+            } else {
+                self.toast(ms("PC is busy generating another image — wait for it to finish", "الحاسوب مشغول بإنشاء صورة أخرى — انتظر حتى تنتهي"));
+            }
             return;
         }
         if !self.comfy_up {
@@ -1406,6 +1795,8 @@ impl StudioApp {
         log_model_event(format!("{} · {}", self.model.short(), tr("generation started", "بدأ التوليد")));
         let (w, h) = SIZES[self.size_idx].1;
         let mut gp = GenParams::new(prompt, self.model, w, h, new_seed());
+        gp.mode = self.gen_mode;
+        gp.quality = self.gen_mode == GEN_HIGH; // best-of-3 only in the opt-in High quality mode
         if let Some(sess) = self.sessions.get(&sid) {
             if let Some(prev_img) = sess.items.iter().rev().find_map(|it| match it {
                 ChatItem::Asst(m) => match &m.state {
@@ -1419,6 +1810,33 @@ impl StudioApp {
         }
         self.start_generation(sid, gp, ctx);
         self.write_session(sid);
+    }
+
+    /// Switch the model used for the next generation — refused while another model is still
+    /// working on the GPU (PC or phone): a new model may only load after the current one finishes.
+    fn set_model_checked(&mut self, m: ModelKind) -> bool {
+        if !model_present(m) {
+            self.mgr_open = true;
+            self.toast(ms("That model is not downloaded yet — download it in Runtimes & Models", "هذا النموذج غير منزّل بعد — نزّله من البرامج والنماذج"));
+            return false;
+        }
+        if let Some((cur, by)) = vram_active() {
+            if cur != m {
+                let msg = if is_ar() {
+                    format!("{} ما زال يعمل على {} — انتظر حتى ينتهي قبل تحميل نموذج آخر", cur.short(), if by == VRAM_BY_PHONE { "الهاتف" } else { "الحاسوب" })
+                } else {
+                    format!("{} is still working on the {} — wait for it to finish before loading another model", cur.short(), if by == VRAM_BY_PHONE { "phone" } else { "PC" })
+                };
+                self.toast(msg);
+                return false;
+            }
+        } else if ACTIVE_GEN.load(Ordering::SeqCst) && m != self.model {
+            // a job was just accepted and has not registered its model yet
+            self.toast(ms("A model is still working — wait for it to finish before loading another model", "ما زال أحد النماذج يعمل — انتظر حتى ينتهي قبل تحميل نموذج آخر"));
+            return false;
+        }
+        self.model = m;
+        true
     }
 
     fn start_generation(&mut self, sid: usize, p: GenParams, ctx: &egui::Context) {
@@ -1465,8 +1883,9 @@ impl StudioApp {
             }
             Cmd::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Cmd::SetModel(m) => {
-                self.model = m;
-                self.toast(T(&format!("model  ·  {}", m.short())));
+                if self.set_model_checked(m) {
+                    self.toast(T(&format!("model  ·  {}", m.short())));
+                }
             }
             Cmd::SetSize(i) => self.size_idx = i.min(SIZES.len() - 1),
             Cmd::SetTheme(light) => {
@@ -1858,20 +2277,39 @@ fn draw_top_bar(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
     let p = ui.painter().clone();
     let cy = bar.center().y;
 
-    // ---- compact GPU VRAM meter (bar only) at the reading-end side — click → Model & GPU popup ----
+    // ---- compact VRAM meter pill at the reading-end side — click → Model & System dropdown below ----
     let gs = gpu_stats().lock().map(|g| g.clone()).unwrap_or_default();
     let meter_w = 116.0_f32;
     let pill_x = if rtl { bar.left() + 10.0 } else { bar.right() - caps_w - 10.0 - meter_w };
     let pill = Rect::from_min_size(egui::pos2(pill_x, cy - 13.0), Vec2::new(meter_w, 26.0));
+    app.gpu_anchor = pill;
+    // live VRAM owner: dot = dim (nothing loaded) · green (model idle in VRAM) · amber pulse (working)
+    let vnow = vram_snapshot();
+    let (mtip, mdot_col, mdot_pulse) = if let Some(am) = vnow.active {
+        let by = vnow.active_origin;
+        let who = if by == VRAM_BY_PHONE { tr("from phone", "من الهاتف") } else { tr("from PC", "من الحاسوب") };
+        let head = if vnow.resident == Some(am) { tr("Generating now", "جارٍ التوليد الآن") } else { tr("Loading into VRAM", "جارٍ التحميل إلى الذاكرة") };
+        (format!("{head}: {} · {who} · {}", am.short(), tr("click for details", "اضغط للتفاصيل")), c_accent(), 0.55 + 0.45 * ((t * 4.0).sin() as f32).abs())
+    } else if let Some(rm) = vnow.resident {
+        let who = match vnow.origin {
+            VRAM_BY_PHONE => tr("loaded from phone", "محمّل من الهاتف"),
+            VRAM_BY_COMFY => tr("already loaded in ComfyUI", "محمّل مسبقًا في ComfyUI"),
+            _ => tr("loaded from PC", "محمّل من الحاسوب"),
+        };
+        (format!("{}: {} · {who} · {}", tr("In VRAM", "في ذاكرة كارت الشاشة"), rm.short(), tr("idle", "خامل")), c_green(), 1.0)
+    } else {
+        (format!("{} — {}", tr("No model loaded in VRAM", "لا يوجد نموذج محمّل في ذاكرة كارت الشاشة"), tr("click to inspect", "اضغط للاستعراض")), rgb(84, 90, 98), 1.0)
+    };
     let presp = ui
         .interact(pill, ui.id().with("gpu_meter"), egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(T(tr("System monitor & model log", "مراقبة النظام وسجل النموذج")));
+        .on_hover_text(T(&mtip));
     let phv = anim_bool(ui.ctx(), "gpu_meter_hv", presp.hovered() || app.gpu_open, 0.12);
     p.rect_filled(pill, CornerRadius::same(10), lerp_color(rgb(18, 20, 23), c_card_hi(), phv));
     let mstroke = if app.gpu_open { c_accent_soft() } else { lerp_color(c_border(), c_border_hi(), phv) };
     p.rect_stroke(pill, CornerRadius::same(10), Stroke::new(1.0, mstroke), egui::StrokeKind::Inside);
-    let barrect = Rect::from_min_size(egui::pos2(pill.left() + 10.0, cy - 3.5), Vec2::new(meter_w - 20.0, 7.0));
+    p.circle_filled(egui::pos2(if rtl { pill.right() - 10.0 } else { pill.left() + 10.0 }, cy), 3.0, mdot_col.gamma_multiply(mdot_pulse));
+    let barrect = Rect::from_min_size(egui::pos2(if rtl { pill.left() + 8.0 } else { pill.left() + 18.0 }, cy - 3.5), Vec2::new(meter_w - 26.0, 7.0));
     p.rect_filled(barrect, CornerRadius::same(4), rgb(38, 40, 45));
     if gs.ok {
         let tot_gb = gs.total_mb as f32 / 1024.0;
@@ -1891,7 +2329,7 @@ fn draw_top_bar(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Action
         }
     }
     // keep the live meter fresh
-    ui.ctx().request_repaint_after(Duration::from_millis(1400));
+    ui.ctx().request_repaint_after(Duration::from_millis(if vnow.active.is_some() { 120 } else { 1400 }));
 
     // ---- Runtimes & Models button (icon-only, sits next to the VRAM meter; dot = setup needed / update)
     let mgr_w = 28.0_f32;
@@ -3265,12 +3703,13 @@ fn draw_composer(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Actio
                 // [+] button (does nothing for now)
                 let _ = icon_button(ui, "plusbtn", 28.0, false, IC_PLUS);
                 ui.add_space(3.0);
-                // "Build ⌄" mode menu (Plan is locked)
-                let create_label = T(tr("Build", "بناء"));
-                let r = select_trigger(ui, "create_trig", None, &create_label, false, app.menu == 3);
+                // speed / quality preset: Fast · Normal · High quality (helpers only in High)
+                let mode_label = T(gen_mode_label(app.gen_mode));
+                let r = select_trigger(ui, "mode_trig", Some(IC_GAUGE), &mode_label, app.gen_mode == GEN_NORMAL, app.menu == 3);
                 if r.clicked() {
                     app.menu = if app.menu == 3 { 0 } else { 3 };
                     app.menu_anchor = r.rect;
+                    app.lora_open = false;
                 }
                 create_rect = Some(r.rect);
                 ui.add_space(2.0);
@@ -3278,6 +3717,7 @@ fn draw_composer(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Actio
                 let r = model_readout_trigger(ui, "model_trig", app.model, app.menu == 1);
                 if r.clicked() {
                     app.menu = if app.menu == 1 { 0 } else { 1 };
+                    app.lora_open = false;
                     if rtl {
                         app.menu_anchor = Rect::from_min_size(egui::pos2(r.rect.left(), r.rect.top()), egui::Vec2::new((create_rect.map(|c| c.right()).unwrap_or(r.rect.right()) - r.rect.left()).max(r.rect.width()), r.rect.height()));
                     } else {
@@ -3290,12 +3730,25 @@ fn draw_composer(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Actio
                 if r.clicked() {
                     app.menu = if app.menu == 2 { 0 } else { 2 };
                     app.menu_anchor = r.rect;
+                    app.lora_open = false;
+                }
+                ui.add_space(2.0);
+                // LoRA manager: download + inject enabled LoRAs into the prompt
+                let lora_count = load_loras().iter().filter(|l| l.enabled && lora_compatible(l, app.model)).count();
+                let lora_lbl = if lora_count > 0 { T(&format!("LoRA {}", lora_count.min(3))) } else { T(tr("LoRA", "LoRA")) };
+                let r = select_trigger(ui, "lora_trig", Some(IC_SPARKLES), &lora_lbl, lora_count == 0, app.lora_open);
+                if r.clicked() {
+                    app.lora_open = !app.lora_open;
+                    app.lora_anchor = r.rect;
+                    if app.lora_open {
+                        app.menu = 0;
+                    }
                 }
                 // send / stop button on the opposite edge
                 let send_layout = if rtl { Layout::left_to_right(Align::Center) } else { Layout::right_to_left(Align::Center) };
                 ui.with_layout(send_layout, |ui| {
                     let light = is_light();
-                    let can_send = has_text && !app.busy && app.comfy_up;
+                    let can_send = has_text && !app.busy && app.comfy_up && vram_active().is_none();
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(32.0, 32.0), egui::Sense::click());
                     let resp = resp.on_hover_cursor(if can_send || app.busy { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default });
                     let hv = anim_bool(ui.ctx(), ui.id().with("sendbtn"), resp.hovered(), 0.10);
@@ -3317,8 +3770,13 @@ fn draw_composer(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Actio
                         if resp.clicked() {
                             if can_send {
                                 actions.push(Action::Submit);
-                            } else if has_text && !app.comfy_up && !app.busy {
-                                actions.push(Action::Toast(ms("ComfyUI is still loading — the Create button unlocks automatically", "ما زال ComfyUI قيد التحميل — سيُفتح زر الإنشاء تلقائيًا عند الجاهزية")));
+                            } else if has_text {
+                                if let Some((m, by)) = vram_active() {
+                                    let who = if by == VRAM_BY_PHONE { tr("phone", "الهاتف") } else { tr("PC", "الحاسوب") };
+                                    actions.push(Action::Toast(T(&format!("{} is still working on the {} — wait for it to finish", m.short(), who))));
+                                } else if !app.comfy_up && !app.busy {
+                                    actions.push(Action::Toast(ms("ComfyUI is still loading — the Create button unlocks automatically", "ما زال ComfyUI قيد التحميل — سيُفتح زر الإنشاء تلقائيًا عند الجاهزية")));
+                                }
                             }
                         }
                     }
@@ -3329,7 +3787,19 @@ fn draw_composer(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Actio
     let ctx = ui.ctx().clone();
     if app.menu == 1 {
         let present = [model_present(ModelKind::ZImage), model_present(ModelKind::Illustrious), model_present(ModelKind::SanaSprint), model_present(ModelKind::NoobAI)];
+        let busy_model = vram_active();
         let hint = |kind: ModelKind, ok: bool, en: &'static str, ar: &'static str| -> String {
+            if let Some((cur, by)) = busy_model {
+                if cur != kind {
+                    // another model owns the GPU until its job finishes
+                    let who = if by == VRAM_BY_PHONE { tr("phone", "الهاتف") } else { tr("PC", "الحاسوب") };
+                    return if is_ar() {
+                        format!("مقفل · {} يعمل على {}", cur.short(), who)
+                    } else {
+                        format!("locked · {} is working on {}", cur.short(), who)
+                    };
+                }
+            }
             if ok {
                 let gs = gpu_stats().lock().map(|g| g.clone()).unwrap_or_default();
                 let fit = fit_model(kind, &gs);
@@ -3365,7 +3835,12 @@ fn draw_composer(app: &mut StudioApp, ui: &mut egui::Ui, actions: &mut Vec<Actio
         draw_menu(app, &ctx, "menu_size", app.menu_anchor, 232.0, opts, actions);
     }
     if app.menu == 3 {
-        draw_mode_menu(app, &ctx, actions);
+        let opts = vec![
+            MenuOpt { label: tr("Fast", "سريع").to_string(), hint: ms("1 image · fewest steps · no helpers", "صورة واحدة · أقل خطوات · بلا مساعدات"), selected: app.gen_mode == GEN_FAST, action: Action::SelectGenMode(GEN_FAST), model: None },
+            MenuOpt { label: tr("Normal", "عادي").to_string(), hint: ms("1 image · balanced steps · no helpers", "صورة واحدة · خطوات متوازنة · بلا مساعدات"), selected: app.gen_mode == GEN_NORMAL, action: Action::SelectGenMode(GEN_NORMAL), model: None },
+            MenuOpt { label: tr("High quality", "جودة عالية").to_string(), hint: ms("more steps · best-of-3 & helpers if installed", "خطوات أكثر · أفضل 3 ومساعدات إن وُجدت"), selected: app.gen_mode == GEN_HIGH, action: Action::SelectGenMode(GEN_HIGH), model: None },
+        ];
+        draw_menu(app, &ctx, "menu_mode", app.menu_anchor, 392.0, opts, actions);
     }
 }
 
@@ -3718,7 +4193,7 @@ fn draw_settings(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<Act
                     let desc_font = FontId::new(12.3, FontFamily::Proportional);
                     let wrap_w = ui.available_width();
                     if MOBILE_SERVER_OK.load(Ordering::Relaxed) {
-                        let line = T(&format!("● {}  http://{}:{}", tr("listening on", "يستمع على"), local_ip(), MOBILE_PORT));
+                        let line = T(&format!("● {}  http://{}:{}", tr("listening on", "يستمع على"), local_ip(), mobile_port()));
                         ui.label(mono(line, 12.0, c_green()));
                         let desc = tr("Open the OpenStudio Android app on the same Wi-Fi. It finds this PC automatically (UDP 45678) and connects right away.", "افتح تطبيق OpenStudio للأندرويد على نفس شبكة الواي فاي. سيجد هذا الحاسوب تلقائيًا (UDP 45678) ويتصل مباشرة.");
                         let lines = word_wrap_lines(ui, &desc, desc_font.clone(), wrap_w - 8.0);
@@ -3894,8 +4369,9 @@ impl eframe::App for StudioApp {
         self.poll_events(ctx);
         self.poll_library(ctx);
         let has_pending = self.busy;
-        if has_pending || self.palette_open || self.settings_open || self.ws_dialog_open || self.sidebar_open || self.library_open || self.lib_viewer.is_some() || self.share_open || self.pin_open || self.power_open || self.mgr_open {
-            ctx.request_repaint_after(Duration::from_millis(if has_pending { 40 } else { 120 }));
+        let remote_busy = gen_busy_any() && !self.busy;
+        if has_pending || remote_busy || self.gpu_open || self.lora_open || self.menu != 0 || self.palette_open || self.settings_open || self.ws_dialog_open || self.sidebar_open || self.library_open || self.lib_viewer.is_some() || self.share_open || self.pin_open || self.power_open || self.mgr_open {
+            ctx.request_repaint_after(Duration::from_millis(if has_pending || remote_busy { 40 } else { 120 }));
         }
         // downloads / update check: keep the progress bars alive
         if mgr_any_active() || ai_installing() || self.ai_open {
@@ -3944,6 +4420,8 @@ impl eframe::App for StudioApp {
                 self.ai_open = false;
             } else if self.mgr_open {
                 self.mgr_open = false;
+            } else if self.lora_open {
+                self.lora_open = false;
             } else if self.gpu_open {
                 self.gpu_open = false;
             } else if self.rename_open {
@@ -4126,6 +4604,7 @@ impl eframe::App for StudioApp {
         draw_chat_menu(self, ctx, &mut actions);
         draw_rename_dialog(self, ctx, &mut actions);
         draw_gpu_popup(self, ctx, &mut actions);
+        draw_lora_popup(self, ctx, &mut actions);
         draw_mgr_popup(self, ctx, &mut actions);
         draw_ai_window(self, ctx);
 
@@ -4135,39 +4614,103 @@ impl eframe::App for StudioApp {
                 Action::Submit => self.submit(ctx),
                 Action::Stop => {
                     if self.busy {
-                        thread::spawn(|| {
-                            let _ = ureq::post(&format!("{COMFY_URL}/interrupt")).call();
-                        });
-                        self.busy = false;
-                        ACTIVE_GEN.store(false, Ordering::SeqCst);
-                        if let Some(sid) = self.active_sid() {
-                            if let Some(sess) = self.sessions.get_mut(&sid) {
-                                if let Some(ChatItem::Asst(m)) = sess.items.last_mut() {
-                                    if matches!(m.state, AsstState::Pending { .. }) {
-                                        m.state = AsstState::Stopped;
+                        self.stop_pc_generation();
+                    }
+                }
+                Action::StopAny => {
+                    if self.busy {
+                        self.stop_pc_generation();
+                    } else if let Some((m, _)) = vram_active() {
+                        // phone / remote job: cancel every unfinished phone job and interrupt the GPU work
+                        let mut any = false;
+                        if let Ok(all) = jobs().lock() {
+                            for j in all.iter() {
+                                if let Ok(mut st) = j.state.lock() {
+                                    if !st.done {
+                                        st.canceled = true;
+                                        any = true;
                                     }
                                 }
                             }
                         }
-                        if let Some(sid) = self.active_sid() {
-                            self.write_session(sid);
+                        if any {
+                            GEN_CANCEL.store(true, Ordering::SeqCst);
+                            thread::spawn(|| {
+                                let _ = ureq::post(&format!("{COMFY_URL}/interrupt")).call();
+                            });
+                            if m == ModelKind::SanaSprint {
+                                // SANA runs in its own worker: stop it so the VRAM is released and the job ends
+                                thread::spawn(stop_sana_worker);
+                            }
+                            log_model_event(ms("generation stopped", "تم إيقاف التوليد"));
+                            self.toast(ms("generation stopped", "تم إيقاف التوليد"));
                         }
-                        log_model_event(ms("generation stopped", "تم إيقاف التوليد"));
-                        self.toast(ms("generation stopped", "تم إيقاف التوليد"));
                     }
                 }
                 Action::SelectModel(m) => {
                     self.menu = 0;
-                    if model_present(m) {
-                        self.model = m;
-                    } else {
-                        self.mgr_open = true;
-                        self.toast(ms("That model is not downloaded yet — download it in Runtimes & Models", "هذا النموذج غير منزّل بعد — نزّله من البرامج والنماذج"));
-                    }
+                    self.set_model_checked(m);
                 }
                 Action::SizePreset(i) => {
                     self.size_idx = i.min(SIZES.len() - 1);
                     self.menu = 0;
+                }
+                Action::SelectGenMode(m) => {
+                    let m = m.min(GEN_HIGH);
+                    self.menu = 0;
+                    self.gen_mode = m;
+                    GEN_MODE.store(m, Ordering::Relaxed);
+                    save_ui_prefs();
+                    let hint = match m {
+                        GEN_FAST => tr("1 image · fewest steps · no helper models", "صورة واحدة · أقل عدد خطوات · بدون نماذج مساعدة"),
+                        GEN_HIGH => tr("best quality · more steps · helpers if installed", "أفضل جودة · خطوات أكثر · النماذج المساعدة إن وُجدت"),
+                        _ => tr("1 image · balanced steps · no helper models", "صورة واحدة · خطوات متوازنة · بدون نماذج مساعدة"),
+                    };
+                    self.toast(T(&format!("{}  ·  {}", gen_mode_label(m), hint)));
+                }
+                Action::LoraClose => self.lora_open = false,
+                Action::LoraSetEnabled(file, on) => {
+                    let mut list = load_loras();
+                    let mut msg: Option<String> = None;
+                    if let Some(l) = list.iter_mut().find(|l| l.file == file) {
+                        l.enabled = on;
+                        msg = Some(if on {
+                            if is_ar() { format!("سيُحقن {} في الأوامر القادمة", l.name) } else { format!("{} will be injected into the next prompts", l.name) }
+                        } else if is_ar() {
+                            format!("تم إيقاف حقن {}", l.name)
+                        } else {
+                            format!("{} is no longer injected", l.name)
+                        });
+                    }
+                    if let Some(msg) = msg {
+                        save_loras(&list);
+                        self.toast(msg);
+                    }
+                }
+                Action::LoraSetStrength(file, strength) => {
+                    let mut list = load_loras();
+                    if let Some(l) = list.iter_mut().find(|l| l.file == file) {
+                        l.strength = strength.clamp(0.0, 1.5);
+                        l.clip_strength = l.strength;
+                        save_loras(&list);
+                    }
+                }
+                Action::LoraRemove(file) => {
+                    let mut list = load_loras();
+                    if list.iter().any(|l| l.file == file) {
+                        let _ = std::fs::remove_file(loras_pc_dir().join(&file));
+                        list.retain(|l| l.file != file);
+                        save_loras(&list);
+                        self.toast(ms("LoRA removed", "تم حذف الـ LoRA"));
+                    }
+                }
+                Action::LoraDownload { url, triggers, strength } => {
+                    if url.trim().is_empty() {
+                        self.toast(ms("Paste a direct LoRA download link first (.safetensors)", "الصق رابط تنزيل مباشر للـ LoRA أولًا (.safetensors)"));
+                    } else {
+                        start_lora_download(url.trim().to_string(), triggers, strength, &mut self.lora_url, &mut self.lora_triggers);
+                        self.toast(ms("Downloading LoRA… it will be injected automatically once ready", "جارٍ تنزيل الـ LoRA… سيُحقن تلقائيًا فور الجاهزية"));
+                    }
                 }
                 Action::NewSession => {
                     self.library_open = false;
@@ -4270,7 +4813,10 @@ impl eframe::App for StudioApp {
                         _ => None,
                     };
                     if let Some((prompt, model, width, height)) = prev {
-                        self.start_generation(sid, GenParams::new(prompt, model, width, height, new_seed()), ctx);
+                        let mut gp = GenParams::new(prompt, model, width, height, new_seed());
+                        gp.mode = self.gen_mode;
+                        gp.quality = self.gen_mode == GEN_HIGH;
+                        self.start_generation(sid, gp, ctx);
                     } else {
                         ACTIVE_GEN.store(false, Ordering::SeqCst);
                     }
@@ -6246,79 +6792,6 @@ fn draw_rename_dialog(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Ve
         });
 }
 
-// ------------------------------------------------------------------ Build / Plan mode menu (Plan is locked)
-fn draw_mode_menu(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<Action>) {
-    let anchor = app.menu_anchor;
-    let screen = ctx.content_rect();
-    let rtl = is_ar();
-    let width = 252.0_f32;
-    let est_h = 2.0 * 35.0 + 11.0;
-    let below = anchor.bottom() + 6.0;
-    let py = if below + est_h > screen.bottom() - 6.0 { anchor.top() - est_h - 6.0 } else { below };
-    let px = (if rtl { anchor.right() - width } else { anchor.left() }).clamp(6.0, (screen.right() - width - 6.0).max(6.0));
-    let mut clicked_out = false;
-    let area = egui::Area::new(egui::Id::new("mode_menu"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(egui::pos2(px, py))
-        .constrain(false)
-        .show(ctx, |ui| {
-            ui.set_width(width);
-            egui::Frame::default()
-                .fill(rgb(22, 24, 27))
-                .stroke(Stroke::new(1.0, c_border_hi()))
-                .corner_radius(12)
-                .inner_margin(Margin::same(5))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        // Build — the only active mode
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width - 10.0, 34.0), egui::Sense::click());
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let p = ui.painter();
-                        p.rect_filled(rect, CornerRadius::same(8), c_card_hi().gamma_multiply(0.9));
-                        let lbl = T(tr("Build", "بناء"));
-                        let hint = T(tr("create images", "إنشاء الصور"));
-                        if rtl {
-                            p.rect_filled(Rect::from_min_size(egui::pos2(rect.right() - 2.5, rect.top() + 8.0), Vec2::new(2.5, 18.0)), CornerRadius::same(2), c_accent());
-                            paint_icon(p, egui::pos2(rect.right() - 16.0, rect.center().y), IC_CHECK, 13.0, c_accent());
-                            p.text(egui::pos2(rect.right() - 30.0, rect.center().y), Align2::RIGHT_CENTER, lbl, FontId::new(12.5, FontFamily::Monospace), c_accent());
-                            p.text(egui::pos2(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, hint, FontId::new(10.0, FontFamily::Monospace), c_dim());
-                        } else {
-                            p.rect_filled(Rect::from_min_size(egui::pos2(rect.left(), rect.top() + 8.0), Vec2::new(2.5, 18.0)), CornerRadius::same(2), c_accent());
-                            paint_icon(p, egui::pos2(rect.left() + 16.0, rect.center().y), IC_CHECK, 13.0, c_accent());
-                            p.text(egui::pos2(rect.left() + 30.0, rect.center().y), Align2::LEFT_CENTER, lbl, FontId::new(12.5, FontFamily::Monospace), c_accent());
-                            p.text(egui::pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, hint, FontId::new(10.0, FontFamily::Monospace), c_dim());
-                        }
-                        if resp.clicked() {
-                            app.menu = 0;
-                            clicked_out = true;
-                        }
-                        // Plan — locked / not available for now
-                        let (rect2, _resp2) = ui.allocate_exact_size(Vec2::new(width - 10.0, 34.0), egui::Sense::click());
-                        let p = ui.painter();
-                        let lbl2 = T(tr("Plan", "خطة"));
-                        let hint2 = T(tr("locked", "مقفل"));
-                        if rtl {
-                            paint_icon(p, egui::pos2(rect2.right() - 16.0, rect2.center().y), IC_LOCK, 12.5, c_dim());
-                            p.text(egui::pos2(rect2.right() - 30.0, rect2.center().y), Align2::RIGHT_CENTER, lbl2, FontId::new(12.5, FontFamily::Monospace), c_dim());
-                            p.text(egui::pos2(rect2.left() + 10.0, rect2.center().y), Align2::LEFT_CENTER, hint2, FontId::new(10.0, FontFamily::Monospace), c_dim());
-                        } else {
-                            paint_icon(p, egui::pos2(rect2.left() + 16.0, rect2.center().y), IC_LOCK, 12.5, c_dim());
-                            p.text(egui::pos2(rect2.left() + 30.0, rect2.center().y), Align2::LEFT_CENTER, lbl2, FontId::new(12.5, FontFamily::Monospace), c_dim());
-                            p.text(egui::pos2(rect2.right() - 10.0, rect2.center().y), Align2::RIGHT_CENTER, hint2, FontId::new(10.0, FontFamily::Monospace), c_dim());
-                        }
-                    });
-                });
-        });
-    let popup_rect = area.response.rect;
-    let pressed = ctx.input(|i| i.pointer.any_pressed());
-    let ptr = ctx.input(|i| i.pointer.interact_pos());
-    if clicked_out || (pressed && ptr.map(|pp| !popup_rect.contains(pp) && !anchor.contains(pp)).unwrap_or(false)) {
-        app.menu = 0;
-    }
-}
-
-
 // ------------------------------------------------------------------ system stats (CPU / GPU / RAM / VRAM / disk) + model log
 #[derive(Clone, Default)]
 struct DiskInfo {
@@ -8137,257 +8610,622 @@ fn draw_mgr_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<A
         }
     }
 }
-fn draw_gpu_popup(app: &mut StudioApp, ctx: &egui::Context, _actions: &mut Vec<Action>) {
+/// "from PC" / "from phone" for the hero card.
+fn vram_origin_text(origin: u8) -> String {
+    if origin == VRAM_BY_PHONE {
+        if is_ar() { "من الهاتف".to_string() } else { "from phone".to_string() }
+    } else if origin == VRAM_BY_COMFY {
+        if is_ar() { "من ComfyUI".to_string() } else { "from ComfyUI".to_string() }
+    } else if is_ar() {
+        "من الحاسوب".to_string()
+    } else {
+        "from PC".to_string()
+    }
+}
+/// Compact elapsed time for the "working for …" line.
+fn vram_short_dur(secs: u64) -> String {
+    if secs < 60 {
+        if is_ar() { format!("{secs} ث") } else { format!("{secs}s") }
+    } else if secs < 3600 {
+        if is_ar() { format!("{} د", secs / 60) } else { format!("{}m", secs / 60) }
+    } else if is_ar() {
+        format!("{} س", secs / 3600)
+    } else {
+        format!("{}h", secs / 3600)
+    }
+}
+
+/// "Model & System" — a dropdown popover anchored right under the top-bar VRAM pill (no centered
+/// modal, no dimmed backdrop): live VRAM owner (PC or phone), system bars, model fit and the model
+/// log, scrolling inside itself on short windows.
+fn draw_gpu_popup(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
     if !app.gpu_open {
         return;
     }
     let rtl = is_ar();
     let screen = ctx.content_rect();
-    let k = anim_bool(ctx, egui::Id::new("gpu_k"), true, 0.16);
-    ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("gpu_dim_layer"))).rect_filled(screen, CornerRadius::same(0), Color32::from_black_alpha((130.0 * k) as u8));
+    let t = ctx.input(|i| i.time);
+    let k = anim_bool(ctx, egui::Id::new("gpu_k"), true, 0.14);
+    let v = vram_snapshot();
     let gs = gpu_stats().lock().map(|g| g.clone()).unwrap_or_default();
-    egui::Area::new(egui::Id::new("gpu_area"))
+
+    // ---- geometry: directly below the VRAM pill (mirrored in RTL), height capped to the window ----
+    let pop_w = 500.0_f32.min((screen.width() - 20.0).max(260.0));
+    let anchor = if app.gpu_anchor == Rect::NOTHING {
+        let x = if rtl { screen.left() + 234.0 } else { screen.right() - 234.0 - 116.0 };
+        Rect::from_min_size(egui::pos2(x, 44.0), Vec2::new(116.0, 26.0))
+    } else {
+        app.gpu_anchor
+    };
+    let px = (if rtl { anchor.left() } else { anchor.right() - pop_w }).clamp(screen.left() + 10.0, (screen.right() - pop_w - 10.0).max(screen.left() + 10.0));
+    let base_y = anchor.bottom() + 8.0;
+    let py = base_y - (1.0 - k) * 7.0;
+    // the card can never extend past the bottom edge of the app window
+    let max_h = (screen.bottom() - 10.0 - base_y).max(150.0);
+    let body_max = (max_h - 24.0).max(120.0); // frame inner margins 12 + 12
+
+    // ---- hero state: the model that is really loaded / working in VRAM right now ----
+    let working = v.active.is_some();
+    let hero_model = v.active.or(v.resident);
+    let hero_origin = if v.active.is_some() { v.active_origin } else { v.origin };
+    let loading = working && v.loading;
+    let (status_txt, status_col): (String, Color32) = if let Some(_am) = v.active {
+        if loading {
+            (T(tr("LOADING INTO VRAM…", "جارٍ التحميل إلى الذاكرة…")), c_accent())
+        } else {
+            (T(tr("GENERATING…", "قيد التوليد…")), c_accent())
+        }
+    } else if v.resident.is_some() {
+        (T(tr("LOADED · IDLE", "محمّل · خامل")), c_green())
+    } else {
+        (T(tr("VRAM FREE", "الذاكرة فارغة")), c_muted())
+    };
+    let pulse = if working { 0.55 + 0.45 * ((t * 4.0).sin() as f32).abs() } else { 1.0 };
+
+    let area = egui::Area::new(egui::Id::new("gpu_area"))
         .order(egui::Order::Foreground)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_pos(egui::pos2(px, py))
+        .constrain(false)
         .show(ctx, |ui| {
-            ui.set_width(620.0);
+            ui.set_width(pop_w);
             ui.multiply_opacity(k);
             egui::Frame::default()
-                .fill(rgb(18, 19, 22))
+                .fill(rgb(17, 18, 21))
                 .stroke(Stroke::new(1.0, c_border_hi()))
-                .corner_radius(16)
-                .inner_margin(Margin::same(20))
+                .corner_radius(14)
+                .inner_margin(Margin::same(12))
+                .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 32, spread: 0, color: Color32::from_black_alpha(130) })
                 .show(ui, |ui| {
-                    // header
-                    let hw = ui.available_width();
-                    ui.allocate_ui_with_layout(Vec2::new(hw, 30.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
-                        ui.label(RichText::new(T(tr("Model & System", "النموذج والنظام"))).font(FontId::new(20.0, FontFamily::Proportional)).color(c_text()));
-                        let rem = ui.available_width();
-                        if rem > 30.0 {
-                            ui.add_space(rem - 30.0);
-                        }
-                        if icon_button(ui, "gpu_close", 28.0, false, IC_X).clicked() {
-                            app.gpu_open = false;
-                        }
-                    });
-                    ui.add_space(8.0);
+                    // The whole card is one scroll area (wheel / drag): the top "in VRAM" block is
+                    // not pinned, the scrollbar is hidden, and the height never leaves the window.
+                    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), body_max), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt("gpu_scroll")
+                            .max_height(body_max)
+                            .auto_shrink([false, true])
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
 
-                    // ---- system monitor: CPU · GPU · RAM · VRAM + slim disk bars ----
-                    setting_section(ui, tr("SYSTEM MONITOR", "مراقبة النظام"));
-                    ui.add_space(2.0);
-                    if gs.ok {
-                        let info = T(&format!("{}  ·  driver {}", gs.name, gs.driver));
-                        let w = ui.available_width();
-                        ui.allocate_ui_with_layout(Vec2::new(w, 20.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
-                            ui.label(mono(truncate_chars(&info, 64), 11.5, c_muted()));
-                        });
-                        if !gs.cpu_name.is_empty() || gs.ram_total_gb > 0.0 {
-                            let hw_raw = format!(
-                                "{} {} · {}C/{}T · {} GB RAM · {} {} {} GB {}",
-                                tr("CPU", "المعالج"), gs.cpu_name, gs.cpu_cores, gs.cpu_threads, fmt_gb0(gs.ram_total_gb),
-                                tr("disk", "القرص"), gs.app_disk_label, fmt_gb0(gs.app_disk_free_gb), tr("free", "متاح")
-                            );
-                            let hw = T(&hw_raw);
-                            ui.allocate_ui_with_layout(Vec2::new(w, 18.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
-                                ui.label(mono(truncate_chars(&hw, 80), 10.5, c_dim()));
-                            });
-                        }
-                        ui.add_space(3.0);
-                        let light = is_light();
-                        let tot = gs.total_mb as f32 / 1024.0;
-                        let used = gs.used_mb as f32 / 1024.0;
-                        let vram_frac = (used / tot.max(0.1)).clamp(0.0, 1.0);
-                        let ram_frac = (gs.ram_used_gb / gs.ram_total_gb.max(0.1)).clamp(0.0, 1.0);
-                        let gpu_frac = (gs.util as f32 / 100.0).clamp(0.0, 1.0);
-                        let cpu_frac = (gs.cpu_pct as f32 / 100.0).clamp(0.0, 1.0);
-                        let col_cpu = if light { Color32::from_rgb(37, 99, 235) } else { Color32::from_rgb(88, 166, 255) };
-                        let col_gpu = rgb(74, 222, 128);
-                        let col_ram = if light { Color32::from_rgb(8, 145, 178) } else { Color32::from_rgb(34, 211, 238) };
-                        let col_vram = if light { Color32::from_rgb(202, 138, 4) } else { Color32::from_rgb(232, 179, 60) };
-                        let col_disk = if light { Color32::from_rgb(124, 58, 237) } else { Color32::from_rgb(167, 139, 250) };
-                        let mut bar_row = |ui: &mut egui::Ui, label: &str, value: &str, frac: f32, col: Color32, bh: f32, tick: bool| {
-                            let w = ui.available_width();
-                            let row_h = 16.0 + bh + 8.0;
-                            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, row_h), egui::Sense::hover());
-                            let p = ui.painter();
-                            let lab = T(label);
-                            let val = value.to_string();
-                            let lf = FontId::new(12.0, FontFamily::Monospace);
-                            let vf = FontId::new(12.0, FontFamily::Monospace);
-                            if rtl {
-                                p.text(egui::pos2(rect.right(), rect.top() + 8.0), Align2::RIGHT_CENTER, lab, lf, c_muted());
-                                p.text(egui::pos2(rect.left(), rect.top() + 8.0), Align2::LEFT_CENTER, val, vf, c_text());
-                            } else {
-                                p.text(egui::pos2(rect.left(), rect.top() + 8.0), Align2::LEFT_CENTER, lab, lf, c_muted());
-                                p.text(egui::pos2(rect.right(), rect.top() + 8.0), Align2::RIGHT_CENTER, val, vf, c_text());
-                            }
-                            let bar = Rect::from_min_max(egui::pos2(rect.left(), rect.top() + 18.0), egui::pos2(rect.right(), rect.top() + 18.0 + bh));
-                            let rad = CornerRadius::same((bh * 0.5).ceil().min(5.0) as u8);
-                            p.rect_filled(bar, rad, rgb(38, 40, 43));
-                            let f = frac.clamp(0.0, 1.0);
-                            if f > 0.001 {
-                                let fill = if rtl {
-                                    Rect::from_min_max(egui::pos2((bar.right() - bar.width() * f).max(bar.left()), bar.top()), bar.max)
-                                } else {
-                                    Rect::from_min_max(bar.min, egui::pos2((bar.left() + bar.width() * f).min(bar.right()), bar.bottom()))
-                                };
-                                p.rect_filled(fill, rad, col);
-                            }
-                            if tick {
-                                let tx = if rtl { bar.right() - bar.width() * f } else { bar.left() + bar.width() * f };
-                                let tx = tx.clamp(bar.left() + 1.0, bar.right() - 1.0);
-                                p.line_segment([egui::pos2(tx, bar.top() - 2.0), egui::pos2(tx, bar.bottom() + 2.0)], Stroke::new(1.6, Color32::from_gray(235)));
-                            }
-                        };
-                        bar_row(ui, "CPU", &format!("{}%", gs.cpu_pct), cpu_frac, col_cpu, 9.0, false);
-                        bar_row(ui, "GPU", &format!("{}%  ·  {}°C", gs.util, gs.temp), gpu_frac, col_gpu, 9.0, false);
-                        bar_row(ui, "RAM", &format!("{:.1} / {:.1} GB", gs.ram_used_gb, gs.ram_total_gb), ram_frac, col_ram, 9.0, false);
-                        bar_row(ui, tr("VRAM", "ذاكرة كارت الشاشة"), &format!("{:.1} / {:.1} GB", used, tot), vram_frac, col_vram, 11.0, true);
-                        if !gs.disks.is_empty() {
-                            ui.add_space(2.0);
-                            let w = ui.available_width();
-                            ui.allocate_ui_with_layout(Vec2::new(w, 16.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
-                                ui.label(mono(T(tr("DISK", "القرص")), 10.5, c_dim()));
-                            });
-                            for d in gs.disks.iter().take(4) {
-                                let df = (d.used_gb / d.total_gb.max(0.1)).clamp(0.0, 1.0);
-                                bar_row(ui, &d.label, &format!("{:.0} / {:.0} GB  ·  {:.0}%", d.used_gb, d.total_gb, df * 100.0), df, col_disk, 5.0, false);
-                            }
-                        }
-                    } else {
-                        ui.label(mono(T(tr("GPU stats unavailable (nvidia-smi not found)", "إحصاءات كارت الشاشة غير متاحة (nvidia-smi غير موجود)")), 12.0, c_muted()));
-                    }
-                    ui.add_space(10.0);
+                                // ---------- header ----------
+                                let hw = ui.available_width();
+                                ui.allocate_ui_with_layout(Vec2::new(hw, 26.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                    let live_col = if working { c_accent() } else { c_green() };
+                                    let (r, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), egui::Sense::hover());
+                                    let live_pulse = if working { pulse } else if v.resident.is_some() { 0.95 } else { 0.3 };
+                                    ui.painter().circle_filled(r.center(), 3.0, live_col.gamma_multiply(live_pulse));
+                                    ui.label(RichText::new(T(tr("Model & System", "النموذج والنظام"))).font(FontId::new(15.0, FontFamily::Name(Arc::from("sans-medium")))).color(c_text()));
+                                    let rem = ui.available_width();
+                                    if rem > 30.0 {
+                                        ui.add_space(rem - 28.0);
+                                    }
+                                    if icon_button(ui, "gpu_close", 26.0, false, IC_X).clicked() {
+                                        app.gpu_open = false;
+                                    }
+                                });
+                                ui.add_space(8.0);
 
-                    // ---- model + ComfyUI status ----
-                    setting_section(ui, tr("MODEL", "النموذج"));
-                    ui.add_space(2.0);
-                    // read-only readout of the model currently loaded on the GPU (no selector here)
-                    setting_row(ui, tr("Current model", "النموذج الحالي"), 330.0, |ui| {
-                        let cur = app.model;
-                        let loaded = app.comfy_up;
-                        let dot_col = if loaded { c_green() } else { c_amber() };
-                        let label = T(cur.short());
-                        let font = FontId::new(12.5, FontFamily::Monospace);
-                        let tag_raw = if loaded { tr("loaded", "محمّل") } else { tr("not loaded", "غير محمّل") };
-                        let tag = T(tag_raw);
-                        let tf = FontId::new(10.5, FontFamily::Monospace);
-                        let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), c_text()).size().x);
-                        let tagw = ui.fonts_mut(|f| f.layout_no_wrap(tag.clone(), tf.clone(), c_muted()).size().x);
-                        let pw = 12.0 + 22.0 + 8.0 + tw + 14.0 + 8.0 + 7.0 + tagw + 12.0;
-                        let (rect, _) = ui.allocate_exact_size(Vec2::new(pw, 30.0), egui::Sense::hover());
-                        let p = ui.painter();
-                        p.rect_filled(rect, CornerRadius::same(10), rgb(24, 27, 31));
-                        p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, c_border()), egui::StrokeKind::Inside);
-                        let cy = rect.center().y;
-                        if rtl {
-                            paint_model_icon(ui, egui::pos2(rect.right() - 23.0, cy), cur, 22.0);
-                            p.text(egui::pos2(rect.right() - 42.0, cy), Align2::RIGHT_CENTER, label, font, c_text());
-                            let tx = rect.left() + 12.0;
-                            p.circle_filled(egui::pos2(tx + 3.5, cy), 3.5, dot_col);
-                            p.text(egui::pos2(tx + 14.0, cy), Align2::LEFT_CENTER, tag, tf, c_muted());
-                        } else {
-                            paint_model_icon(ui, egui::pos2(rect.left() + 23.0, cy), cur, 22.0);
-                            p.text(egui::pos2(rect.left() + 42.0, cy), Align2::LEFT_CENTER, label, font, c_text());
-                            let tx = rect.right() - 12.0;
-                            p.circle_filled(egui::pos2(tx - 3.5, cy), 3.5, dot_col);
-                            p.text(egui::pos2(tx - 14.0, cy), Align2::RIGHT_CENTER, tag, tf, c_muted());
-                        }
-                    });
-                    {
-                        let (lbl, col) = if app.comfy_up {
-                            (T(tr("● ComfyUI online", "● ComfyUI متصل")), c_green())
-                        } else if app.comfy_starting {
-                            (T(tr("● ComfyUI starting…", "● جارٍ تشغيل ComfyUI…")), c_amber())
-                        } else {
-                            (T(tr("● ComfyUI offline", "● ComfyUI غير متصل")), c_red())
-                        };
-                        let w = ui.available_width();
-                        ui.allocate_ui_with_layout(Vec2::new(w, 24.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
-                            ui.label(mono(lbl, 12.0, col));
-                            ui.label(mono("·  http://127.0.0.1:8188", 11.0, c_dim()));
-                        });
-                    }
-                    ui.add_space(10.0);
+                                // ---------- "in VRAM now" card: the model actually in VRAM + who loaded it ----------
+                                let hero_stroke = if working { c_accent_soft() } else { c_border() };
+                                let hero_fill = if working { rgb(26, 22, 17) } else { rgb(22, 24, 28) };
+                                egui::Frame::default()
+                                    .fill(hero_fill)
+                                    .stroke(Stroke::new(1.0, hero_stroke))
+                                    .corner_radius(12)
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        let w = ui.available_width();
+                                        // caption
+                                        ui.allocate_ui_with_layout(Vec2::new(w, 16.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            ui.label(icon(IC_MEMORY_STICK, 11.5, c_dim()));
+                                            ui.label(mono(T(tr("IN VRAM NOW", "في ذاكرة كارت الشاشة الآن")), 9.5, c_dim()));
+                                        });
 
-                    // ---- model fit: every model vs this PC (VRAM · RAM · disk · CPU) ----
-                    setting_section(ui, tr("MODEL FIT — THIS PC", "ملاءمة النماذج — هذا الجهاز"));
-                    ui.add_space(2.0);
-                    for kind in [ModelKind::ZImage, ModelKind::Illustrious, ModelKind::SanaSprint, ModelKind::NoobAI] {
-                        let fit = fit_model(kind, &gs);
-                        let w = ui.available_width();
-                        let (rect, fresp) = ui.allocate_exact_size(Vec2::new(w, 26.0), egui::Sense::hover());
-                        let p = ui.painter().clone();
-                        let cy = rect.center().y;
-                        paint_model_icon(ui, egui::pos2(if rtl { rect.right() - 12.0 } else { rect.left() + 12.0 }, cy), kind, 18.0);
-                        let name = T(kind.short());
-                        let nf = FontId::new(12.0, FontFamily::Name(Arc::from("sans-medium")));
-                        if rtl {
-                            p.text(egui::pos2(rect.right() - 28.0, cy), Align2::RIGHT_CENTER, name, nf, c_text());
-                        } else {
-                            p.text(egui::pos2(rect.left() + 28.0, cy), Align2::LEFT_CENTER, name, nf, c_text());
-                        }
-                        let chip_txt = fit.chip();
-                        let cf = FontId::new(10.0, FontFamily::Name(Arc::from("mono-medium")));
-                        let cw = ui.fonts_mut(|f| f.layout_no_wrap(chip_txt.clone(), cf.clone(), c_text()).size().x) + 22.0;
-                        let col = fit.color();
-                        let crect = Rect::from_min_size(egui::pos2(if rtl { rect.left() + 6.0 } else { rect.right() - 6.0 - cw }, cy - 10.0), Vec2::new(cw, 20.0));
-                        let (cr, cg, cb) = (col.r(), col.g(), col.b());
-                        p.rect_filled(crect, CornerRadius::same(10), Color32::from_rgba_unmultiplied(cr, cg, cb, 22));
-                        p.rect_stroke(crect, CornerRadius::same(10), Stroke::new(1.0, Color32::from_rgba_unmultiplied(cr, cg, cb, 110)), egui::StrokeKind::Inside);
-                        p.text(crect.center(), Align2::CENTER_CENTER, chip_txt, cf, col);
-                        let need_raw = format!("{} {:.0} GB VRAM · {:.0} GB RAM", tr("needs", "يحتاج"), fit.vrec, fit.need_ram);
-                        let need = T(&need_raw);
-                        let need_font = FontId::new(10.0, FontFamily::Monospace);
-                        let need_w = ui.fonts_mut(|f| f.layout_no_wrap(need.clone(), need_font.clone(), c_dim()).size().x);
-                        let avail_mid = if rtl { crect.right() - (rect.right() - 28.0) } else { crect.left() - (rect.left() + 28.0) };
-                        if avail_mid > need_w + 16.0 {
-                            if rtl {
-                                p.text(egui::pos2(crect.right() + 8.0, cy), Align2::RIGHT_CENTER, need, need_font, c_dim());
-                            } else {
-                                p.text(egui::pos2(crect.left() - 8.0, cy), Align2::RIGHT_CENTER, need, need_font, c_dim());
-                            }
-                        }
-                        let hover_raw = format!(
-                            "{}: {:.0} GB VRAM ({} {:.0} GB) · {} {:.0} / {:.0} GB · {:.0} GB {} · {:.0} GB {}",
-                            kind.short(), fit.have_vram, tr("needs", "يحتاج"), fit.vrec,
-                            tr("RAM", "الذاكرة"), fit.have_ram, fit.need_ram,
-                            fit.free_disk, tr("disk free", "مساحة قرص متاحة"),
-                            fit.need_disk, tr("needs to download", "مطلوب للتنزيل")
-                        );
-                        let _ = fresp.on_hover_text(T(&hover_raw));
-                    }
-                    ui.add_space(10.0);
+                                        // model icon + name (reading start) … status chip (reading end)
+                                        let (row, _) = ui.allocate_exact_size(Vec2::new(w, 38.0), egui::Sense::hover());
+                                        let p = ui.painter().clone();
+                                        let cy = row.center().y;
+                                        let chip_font = FontId::new(9.5, FontFamily::Name(Arc::from("mono-medium")));
+                                        let cw = ui.fonts_mut(|f| f.layout_no_wrap(status_txt.clone(), chip_font.clone(), status_col).size().x) + 32.0;
+                                        let crect = Rect::from_min_size(egui::pos2(if rtl { row.left() } else { row.right() - cw }, cy - 11.0), Vec2::new(cw, 22.0));
+                                        let (sr, sg, sb) = (status_col.r(), status_col.g(), status_col.b());
+                                        p.rect_filled(crect, CornerRadius::same(11), Color32::from_rgba_unmultiplied(sr, sg, sb, 20));
+                                        p.rect_stroke(crect, CornerRadius::same(11), Stroke::new(1.0, Color32::from_rgba_unmultiplied(sr, sg, sb, 105)), egui::StrokeKind::Inside);
+                                        let cdot_x = if rtl { crect.right() - 11.0 } else { crect.left() + 11.0 };
+                                        p.circle_filled(egui::pos2(cdot_x, cy), 3.0, status_col.gamma_multiply(pulse));
+                                        p.text(
+                                            egui::pos2(if rtl { crect.right() - 20.0 } else { crect.left() + 20.0 }, cy),
+                                            if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
+                                            status_txt.clone(),
+                                            chip_font.clone(),
+                                            status_col.gamma_multiply(0.72 + 0.28 * pulse),
+                                        );
+                                        if let Some(m) = hero_model {
+                                            let icon_x = if rtl { row.right() - 16.0 } else { row.left() + 16.0 };
+                                            paint_model_icon(ui, egui::pos2(icon_x, cy), m, 28.0);
+                                            let f = FontId::new(16.0, FontFamily::Name(Arc::from("sans-medium")));
+                                            let name = T(m.short());
+                                            let nx = if rtl { icon_x - 24.0 } else { icon_x + 24.0 };
+                                            p.text(egui::pos2(nx, cy), if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, name, f, c_text());
+                                        } else {
+                                            let f = FontId::new(14.0, FontFamily::Name(Arc::from("sans-medium")));
+                                            p.text(
+                                                egui::pos2(if rtl { row.right() } else { row.left() }, cy),
+                                                if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
+                                                T(tr("No model loaded", "لا يوجد نموذج محمّل")),
+                                                f,
+                                                c_muted(),
+                                            );
+                                        }
 
-                    // ---- model log ----
-                    setting_section(ui, tr("MODEL LOG", "سجل النموذج"));
-                    ui.add_space(2.0);
-                    let entries: Vec<(u64, String)> = model_log().lock().map(|lg| lg.iter().rev().take(5).cloned().collect()).unwrap_or_default();
-                    if entries.is_empty() {
-                        ui.label(prop(T(tr("No events yet.", "لا توجد أحداث بعد.")), 12.0, c_dim()));
-                    } else {
-                        for (ts, msg) in entries {
-                            let age = T(&fmt_log_age(ts));
-                            let txt = T(&truncate_chars(&msg, 64));
-                            let w = ui.available_width();
-                            ui.allocate_ui_with_layout(Vec2::new(w, 22.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
-                                ui.spacing_mut().item_spacing.x = 7.0;
-                                let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
-                                ui.painter().circle_filled(r.center(), 2.6, c_accent().gamma_multiply(0.85));
-                                ui.label(mono(txt, 11.5, c_muted()));
-                                let rem = ui.available_width();
-                                let aw = ui.fonts_mut(|f| f.layout_no_wrap(age.clone(), FontId::new(10.5, FontFamily::Monospace), c_dim()).size().x);
-                                if rem > aw + 6.0 {
-                                    ui.add_space(rem - aw);
+                                        if let Some(_m) = hero_model {
+                                            // source (PC / phone / ComfyUI icon + text) · state · timing
+                                            let w2 = ui.available_width();
+                                            ui.allocate_ui_with_layout(Vec2::new(w2, 20.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                let (glyph, gcol) = match hero_origin {
+                                                    VRAM_BY_PHONE => (IC_SMARTPHONE, rgb(147, 197, 253)),
+                                                    VRAM_BY_COMFY => (IC_ZAP, c_muted()),
+                                                    _ => (IC_MONITOR, c_muted()),
+                                                };
+                                                ui.label(icon(glyph, 12.5, gcol));
+                                                let by = vram_origin_text(hero_origin);
+                                                let now_s = (now_millis() as u64) / 1000;
+                                                let detail = if working {
+                                                    let dur = vram_short_dur(now_s.saturating_sub(v.active_since / 1000));
+                                                    if loading {
+                                                        if is_ar() { format!("{by} · جارٍ التحميل منذ {dur}") } else { format!("{by} · loading for {dur}") }
+                                                    } else if is_ar() {
+                                                        format!("{by} · يعمل منذ {dur}")
+                                                    } else {
+                                                        format!("{by} · working for {dur}")
+                                                    }
+                                                } else {
+                                                    let age = fmt_log_age(v.since);
+                                                    if is_ar() { format!("{by} · محمّل {age}") } else { format!("{by} · loaded {age}") }
+                                                };
+                                                ui.label(mono(detail, 11.5, c_text().gamma_multiply(0.86)));
+                                            });
+
+                                            // while a job runs: Stop button (PC job or phone job) + lock hint
+                                            if working {
+                                                ui.add_space(2.0);
+                                                let w3 = ui.available_width();
+                                                ui.allocate_ui_with_layout(Vec2::new(w3, 28.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                                    let stop_w = 86.0_f32;
+                                                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(stop_w, 26.0), egui::Sense::click());
+                                                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(T(tr("Stop the running generation", "إيقاف التوليد الجاري")));
+                                                    let hv = anim_bool(ui.ctx(), "gpu_stop_hv", resp.hovered(), 0.10);
+                                                    let p = ui.painter();
+                                                    let bg = lerp_color(rgb(46, 28, 28), rgb(78, 39, 36), hv);
+                                                    p.rect_filled(rect, CornerRadius::same(8), bg);
+                                                    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, lerp_color(rgb(122, 62, 60), c_red(), hv)), egui::StrokeKind::Inside);
+                                                    let fg = lerp_color(c_red(), Color32::WHITE, hv * 0.55);
+                                                    let lbl = T(tr("Stop", "إيقاف"));
+                                                    let icx = if rtl { rect.right() - 17.0 } else { rect.left() + 17.0 };
+                                                    paint_icon(p, egui::pos2(icx, rect.center().y), IC_SQUARE, 9.5, fg);
+                                                    let tx = if rtl { icx - 12.0 } else { icx + 12.0 };
+                                                    p.text(egui::pos2(tx, rect.center().y), if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, lbl, FontId::new(11.5, FontFamily::Name(Arc::from("mono-medium"))), fg);
+                                                    if resp.clicked() {
+                                                        actions.push(Action::StopAny);
+                                                    }
+                                                    let rem = ui.available_width().max(10.0);
+                                                    let hint = ms("another model loads when this job finishes", "يُحمَّل نموذج آخر بعد انتهاء هذه المهمة");
+                                                    let hfont = FontId::new(10.5, FontFamily::Monospace);
+                                                    let htxt = trunc_vis_os(ui, &hint, &hfont, c_muted(), rem - 4.0);
+                                                    ui.label(RichText::new(htxt).font(hfont).color(c_accent().gamma_multiply(0.85)));
+                                                });
+                                            }
+                                        } else {
+                                            let hint = ms(
+                                                "The next generation loads its model here — from the PC or from the phone.",
+                                                "سيُحمَّل نموذج التوليد التالي هنا — من الحاسوب أو من الهاتف.",
+                                            );
+                                            let w3 = ui.available_width();
+                                            let font = FontId::new(10.5, FontFamily::Monospace);
+                                            let lines = word_wrap_lines(ui, &hint, font.clone(), w3 - 4.0);
+                                            let lh = 15.5;
+                                            let (rect, _) = ui.allocate_exact_size(Vec2::new(w3, lines.len() as f32 * lh + 2.0), egui::Sense::hover());
+                                            let p = ui.painter();
+                                            for (i, ln) in lines.iter().enumerate() {
+                                                let ly = rect.top() + i as f32 * lh + 8.0;
+                                                if rtl {
+                                                    p.text(egui::pos2(rect.right() - 2.0, ly), Align2::RIGHT_CENTER, T(ln), font.clone(), c_dim());
+                                                } else {
+                                                    p.text(egui::pos2(rect.left() + 2.0, ly), Align2::LEFT_CENTER, ln.clone(), font.clone(), c_dim());
+                                                }
+                                            }
+                                        }
+                                    });
+                                ui.add_space(8.0);
+
+                                // ---------- ComfyUI status ----------
+                                {
+                                    let (lbl, col) = if app.comfy_up {
+                                        (T(tr("ComfyUI online", "ComfyUI متصل")), c_green())
+                                    } else if app.comfy_starting {
+                                        (T(tr("ComfyUI starting…", "جارٍ تشغيل ComfyUI…")), c_amber())
+                                    } else {
+                                        (T(tr("ComfyUI offline", "ComfyUI غير متصل")), c_red())
+                                    };
+                                    let w = ui.available_width();
+                                    ui.allocate_ui_with_layout(Vec2::new(w, 22.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (r, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), egui::Sense::hover());
+                                        let cpulse = if app.comfy_up { 0.75 + 0.25 * ((t * 2.2).sin() as f32) } else { 1.0 };
+                                        ui.painter().circle_filled(r.center(), 3.2, col.gamma_multiply(cpulse));
+                                        ui.label(mono(lbl, 11.5, col));
+                                        ui.label(mono("·  http://127.0.0.1:8188", 10.5, c_dim()));
+                                    });
                                 }
-                                ui.label(mono(age, 10.5, c_dim()));
+                                ui.add_space(8.0);
+
+                                // ---------- system monitor: CPU · GPU · RAM · VRAM + slim disk bars ----------
+                                setting_section(ui, tr("SYSTEM MONITOR", "مراقبة النظام"));
+                                ui.add_space(2.0);
+                                if gs.ok {
+                                    let w = ui.available_width();
+                                    let info_font = FontId::new(11.5, FontFamily::Monospace);
+                                    let info_raw = format!("{}  ·  driver {}", gs.name, gs.driver);
+                                    let info = trunc_vis_os(ui, &info_raw, &info_font, c_muted(), w - 6.0);
+                                    ui.allocate_ui_with_layout(Vec2::new(w, 20.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
+                                        ui.label(mono(info, 11.5, c_muted()));
+                                    });
+                                    if !gs.cpu_name.is_empty() || gs.ram_total_gb > 0.0 {
+                                        let hw_raw = format!(
+                                            "{} {} · {}C/{}T · {} GB RAM · {} {} {} GB {}",
+                                            tr("CPU", "المعالج"), gs.cpu_name, gs.cpu_cores, gs.cpu_threads, fmt_gb0(gs.ram_total_gb),
+                                            tr("disk", "القرص"), gs.app_disk_label, fmt_gb0(gs.app_disk_free_gb), tr("free", "متاح")
+                                        );
+                                        let hw_font = FontId::new(10.5, FontFamily::Monospace);
+                                        let hw = trunc_vis_os(ui, &hw_raw, &hw_font, c_dim(), w - 6.0);
+                                        ui.allocate_ui_with_layout(Vec2::new(w, 18.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
+                                            ui.label(mono(hw, 10.5, c_dim()));
+                                        });
+                                    }
+                                    ui.add_space(3.0);
+                                    let light = is_light();
+                                    let tot = gs.total_mb as f32 / 1024.0;
+                                    let used = gs.used_mb as f32 / 1024.0;
+                                    let vram_frac = (used / tot.max(0.1)).clamp(0.0, 1.0);
+                                    let ram_frac = (gs.ram_used_gb / gs.ram_total_gb.max(0.1)).clamp(0.0, 1.0);
+                                    let gpu_frac = (gs.util as f32 / 100.0).clamp(0.0, 1.0);
+                                    let cpu_frac = (gs.cpu_pct as f32 / 100.0).clamp(0.0, 1.0);
+                                    let col_cpu = if light { Color32::from_rgb(37, 99, 235) } else { Color32::from_rgb(88, 166, 255) };
+                                    let col_gpu = rgb(74, 222, 128);
+                                    let col_ram = if light { Color32::from_rgb(8, 145, 178) } else { Color32::from_rgb(34, 211, 238) };
+                                    let col_vram = if light { Color32::from_rgb(202, 138, 4) } else { Color32::from_rgb(232, 179, 60) };
+                                    let col_disk = if light { Color32::from_rgb(124, 58, 237) } else { Color32::from_rgb(167, 139, 250) };
+                                    let bar_row = |ui: &mut egui::Ui, label: &str, value: &str, frac: f32, col: Color32, bh: f32, tick: bool| {
+                                        let w = ui.available_width();
+                                        let row_h = 14.0 + bh + 6.0;
+                                        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, row_h), egui::Sense::hover());
+                                        let p = ui.painter();
+                                        let lab = T(label);
+                                        let val = value.to_string();
+                                        let lf = FontId::new(12.0, FontFamily::Monospace);
+                                        let vf = FontId::new(12.0, FontFamily::Monospace);
+                                        if rtl {
+                                            p.text(egui::pos2(rect.right(), rect.top() + 7.0), Align2::RIGHT_CENTER, lab, lf, c_muted());
+                                            p.text(egui::pos2(rect.left(), rect.top() + 7.0), Align2::LEFT_CENTER, val, vf, c_text());
+                                        } else {
+                                            p.text(egui::pos2(rect.left(), rect.top() + 7.0), Align2::LEFT_CENTER, lab, lf, c_muted());
+                                            p.text(egui::pos2(rect.right(), rect.top() + 7.0), Align2::RIGHT_CENTER, val, vf, c_text());
+                                        }
+                                        let bar = Rect::from_min_max(egui::pos2(rect.left(), rect.top() + 16.0), egui::pos2(rect.right(), rect.top() + 16.0 + bh));
+                                        let rad = CornerRadius::same((bh * 0.5).ceil().min(5.0) as u8);
+                                        p.rect_filled(bar, rad, rgb(38, 40, 43));
+                                        let f = frac.clamp(0.0, 1.0);
+                                        if f > 0.001 {
+                                            let fill = if rtl {
+                                                Rect::from_min_max(egui::pos2((bar.right() - bar.width() * f).max(bar.left()), bar.top()), bar.max)
+                                            } else {
+                                                Rect::from_min_max(bar.min, egui::pos2((bar.left() + bar.width() * f).min(bar.right()), bar.bottom()))
+                                            };
+                                            p.rect_filled(fill, rad, col);
+                                        }
+                                        if tick {
+                                            let tx = if rtl { bar.right() - bar.width() * f } else { bar.left() + bar.width() * f };
+                                            let tx = tx.clamp(bar.left() + 1.0, bar.right() - 1.0);
+                                            p.line_segment([egui::pos2(tx, bar.top() - 2.0), egui::pos2(tx, bar.bottom() + 2.0)], Stroke::new(1.6, Color32::from_gray(235)));
+                                        }
+                                    };
+                                    bar_row(ui, "CPU", &format!("{}%", gs.cpu_pct), cpu_frac, col_cpu, 8.0, false);
+                                    bar_row(ui, "GPU", &format!("{}%  ·  {}°C", gs.util, gs.temp), gpu_frac, col_gpu, 8.0, false);
+                                    bar_row(ui, "RAM", &format!("{:.1} / {:.1} GB", gs.ram_used_gb, gs.ram_total_gb), ram_frac, col_ram, 8.0, false);
+                                    bar_row(ui, tr("VRAM", "ذاكرة كارت الشاشة"), &format!("{:.1} / {:.1} GB", used, tot), vram_frac, col_vram, 10.0, true);
+                                    if !gs.disks.is_empty() {
+                                        ui.add_space(2.0);
+                                        let w = ui.available_width();
+                                        ui.allocate_ui_with_layout(Vec2::new(w, 16.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
+                                            ui.label(mono(T(tr("DISK", "القرص")), 10.5, c_dim()));
+                                        });
+                                        for d in gs.disks.iter().take(4) {
+                                            let df = (d.used_gb / d.total_gb.max(0.1)).clamp(0.0, 1.0);
+                                            bar_row(ui, &d.label, &format!("{:.0} / {:.0} GB  ·  {:.0}%", d.used_gb, d.total_gb, df * 100.0), df, col_disk, 5.0, false);
+                                        }
+                                    }
+                                } else {
+                                    ui.label(mono(T(tr("GPU stats unavailable (nvidia-smi not found)", "إحصاءات كارت الشاشة غير متاحة (nvidia-smi غير موجود)")), 12.0, c_muted()));
+                                }
+                                ui.add_space(8.0);
+
+                                // ---------- model fit: every model vs this PC (VRAM · RAM · disk · CPU) ----------
+                                setting_section(ui, tr("MODEL FIT — THIS PC", "ملاءمة النماذج — هذا الجهاز"));
+                                ui.add_space(2.0);
+                                for kind in [ModelKind::ZImage, ModelKind::Illustrious, ModelKind::SanaSprint, ModelKind::NoobAI] {
+                                    let fit = fit_model(kind, &gs);
+                                    let w = ui.available_width();
+                                    let (rect, fresp) = ui.allocate_exact_size(Vec2::new(w, 26.0), egui::Sense::hover());
+                                    let p = ui.painter().clone();
+                                    let cy = rect.center().y;
+                                    paint_model_icon(ui, egui::pos2(if rtl { rect.right() - 12.0 } else { rect.left() + 12.0 }, cy), kind, 18.0);
+                                    let name = T(kind.short());
+                                    let nf = FontId::new(12.0, FontFamily::Name(Arc::from("sans-medium")));
+                                    if rtl {
+                                        p.text(egui::pos2(rect.right() - 28.0, cy), Align2::RIGHT_CENTER, name, nf, c_text());
+                                    } else {
+                                        p.text(egui::pos2(rect.left() + 28.0, cy), Align2::LEFT_CENTER, name, nf, c_text());
+                                    }
+                                    let chip_txt = fit.chip();
+                                    let cf = FontId::new(10.0, FontFamily::Name(Arc::from("mono-medium")));
+                                    let cw = ui.fonts_mut(|f| f.layout_no_wrap(chip_txt.clone(), cf.clone(), c_text()).size().x) + 22.0;
+                                    let col = fit.color();
+                                    let crect = Rect::from_min_size(egui::pos2(if rtl { rect.left() + 6.0 } else { rect.right() - 6.0 - cw }, cy - 10.0), Vec2::new(cw, 20.0));
+                                    let (cr, cg, cb) = (col.r(), col.g(), col.b());
+                                    p.rect_filled(crect, CornerRadius::same(10), Color32::from_rgba_unmultiplied(cr, cg, cb, 22));
+                                    p.rect_stroke(crect, CornerRadius::same(10), Stroke::new(1.0, Color32::from_rgba_unmultiplied(cr, cg, cb, 110)), egui::StrokeKind::Inside);
+                                    p.text(crect.center(), Align2::CENTER_CENTER, chip_txt, cf, col);
+                                    let need_raw = format!("{} {:.0} GB VRAM · {:.0} GB RAM", tr("needs", "يحتاج"), fit.vrec, fit.need_ram);
+                                    let need = T(&need_raw);
+                                    let need_font = FontId::new(10.0, FontFamily::Monospace);
+                                    let need_w = ui.fonts_mut(|f| f.layout_no_wrap(need.clone(), need_font.clone(), c_dim()).size().x);
+                                    let avail_mid = if rtl { crect.right() - (rect.right() - 28.0) } else { crect.left() - (rect.left() + 28.0) };
+                                    if avail_mid > need_w + 16.0 {
+                                        if rtl {
+                                            p.text(egui::pos2(crect.right() + 8.0, cy), Align2::RIGHT_CENTER, need, need_font, c_dim());
+                                        } else {
+                                            p.text(egui::pos2(crect.left() - 8.0, cy), Align2::RIGHT_CENTER, need, need_font, c_dim());
+                                        }
+                                    }
+                                    let hover_raw = format!(
+                                        "{}: {:.0} GB VRAM ({} {:.0} GB) · {} {:.0} / {:.0} GB · {:.0} GB {} · {:.0} GB {}",
+                                        kind.short(), fit.have_vram, tr("needs", "يحتاج"), fit.vrec,
+                                        tr("RAM", "الذاكرة"), fit.have_ram, fit.need_ram,
+                                        fit.free_disk, tr("disk free", "مساحة قرص متاحة"),
+                                        fit.need_disk, tr("needs to download", "مطلوب للتنزيل")
+                                    );
+                                    let _ = fresp.on_hover_text(T(&hover_raw));
+                                }
+                                ui.add_space(8.0);
+
+                                // ---------- model log ----------
+                                setting_section(ui, tr("MODEL LOG", "سجل النموذج"));
+                                ui.add_space(2.0);
+                                let entries: Vec<(u64, String)> = model_log().lock().map(|lg| lg.iter().rev().take(4).cloned().collect()).unwrap_or_default();
+                                if entries.is_empty() {
+                                    ui.label(prop(T(tr("No events yet.", "لا توجد أحداث بعد.")), 12.0, c_dim()));
+                                } else {
+                                    for (ts, msg) in entries {
+                                        let age = T(&fmt_log_age(ts));
+                                        let txt = T(&truncate_chars(&msg, 64));
+                                        let w = ui.available_width();
+                                        ui.allocate_ui_with_layout(Vec2::new(w, 22.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
+                                            ui.spacing_mut().item_spacing.x = 7.0;
+                                            let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
+                                            ui.painter().circle_filled(r.center(), 2.6, c_accent().gamma_multiply(0.85));
+                                            ui.label(mono(txt, 11.5, c_muted()));
+                                            let rem = ui.available_width();
+                                            let aw = ui.fonts_mut(|f| f.layout_no_wrap(age.clone(), FontId::new(10.5, FontFamily::Monospace), c_dim()).size().x);
+                                            if rem > aw + 6.0 {
+                                                ui.add_space(rem - aw);
+                                            }
+                                            ui.label(mono(age, 10.5, c_dim()));
+                                        });
+                                    }
+                                }
+                                ui.add_space(2.0);
                             });
-                        }
-                    }
+                    });
                 });
         });
+
+    // click anywhere outside the dropdown (and outside the pill that toggles it) closes it — like a menu
+    let popup_rect = area.response.rect;
+    let pressed = ctx.input(|i| i.pointer.any_pressed());
+    let ptr = ctx.input(|i| i.pointer.interact_pos());
+    if pressed && ptr.map(|pp| !popup_rect.contains(pp) && !anchor.contains(pp)).unwrap_or(false) {
+        app.gpu_open = false;
+    }
 }
 
+/// LoRA popover in the prompt bar: install list (enable / strength / delete), plus a downloader for
+/// direct .safetensors links. Enabled LoRAs compatible with the chosen model are injected into every
+/// prompt automatically (trigger words in the positive text + LoraLoader nodes in the graph).
+fn draw_lora_popup(app: &mut StudioApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    if !app.lora_open {
+        return;
+    }
+    let rtl = is_ar();
+    let screen = ctx.content_rect();
+    let k = anim_bool(ctx, egui::Id::new("lora_k"), true, 0.14);
+    let pop_w = 470.0_f32.min((screen.width() - 20.0).max(280.0));
+    let anchor = if app.lora_anchor == Rect::NOTHING {
+        Rect::from_min_size(egui::pos2(if rtl { screen.left() + 20.0 } else { screen.right() - 200.0 }, screen.bottom() - 80.0), Vec2::new(160.0, 28.0))
+    } else {
+        app.lora_anchor
+    };
+    let px = (if rtl { anchor.left() } else { anchor.right() - pop_w }).clamp(screen.left() + 10.0, (screen.right() - pop_w - 10.0).max(screen.left() + 10.0));
+    let bottom_y = (anchor.top() - 8.0).clamp(screen.top() + 140.0, screen.bottom() - 10.0);
+    let list_max_h = (bottom_y - screen.top() - 10.0 - 214.0).clamp(76.0, 268.0);
+    let dl = lora_dl_snapshot();
+    let list = load_loras();
+    let active_n = list.iter().filter(|l| l.enabled && lora_compatible(l, app.model)).count();
+
+    let area = egui::Area::new(egui::Id::new("lora_area"))
+        .order(egui::Order::Foreground)
+        .pivot(if rtl { Align2::LEFT_BOTTOM } else { Align2::RIGHT_BOTTOM })
+        .fixed_pos(egui::pos2(px, bottom_y + (1.0 - k) * 6.0))
+        .constrain(false)
+        .show(ctx, |ui| {
+            ui.set_width(pop_w);
+            ui.multiply_opacity(k);
+            egui::Frame::default()
+                .fill(rgb(17, 18, 21))
+                .stroke(Stroke::new(1.0, c_border_hi()))
+                .corner_radius(14)
+                .inner_margin(Margin::same(12))
+                .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 32, spread: 0, color: Color32::from_black_alpha(130) })
+                .show(ui, |ui| {
+                    // ---------- header ----------
+                    let hw = ui.available_width();
+                    ui.allocate_ui_with_layout(Vec2::new(hw, 26.0), if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }, |ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 3.0, if active_n > 0 { c_accent() } else { rgb(84, 90, 98) });
+                        ui.label(RichText::new(T(tr("LoRAs", "LoRA"))).font(FontId::new(15.0, FontFamily::Name(Arc::from("sans-medium")))).color(c_text()));
+                        let sub = if active_n > 0 {
+                            if is_ar() { format!("· {} مُحقنة في {}", active_n.min(3), app.model.short()) } else { format!("· {} injected into {}", active_n.min(3), app.model.short()) }
+                        } else if is_ar() {
+                            "· لا شيء مُحقن حاليًا".to_string()
+                        } else {
+                            "· none injected yet".to_string()
+                        };
+                        ui.label(mono(sub, 10.5, c_muted()));
+                        let rem = ui.available_width();
+                        if rem > 30.0 {
+                            ui.add_space(rem - 28.0);
+                        }
+                        if icon_button(ui, "lora_close", 26.0, false, IC_X).clicked() {
+                            actions.push(Action::LoraClose);
+                        }
+                    });
+                    ui.add_space(2.0);
+                    ui.label(mono(T(tr("Enabled LoRAs for this model are injected automatically (max 3): trigger words go into the prompt.", "تُحقن الـ LoRA المفعّلة لهذا النموذج تلقائيًا (حتى 3): تُضاف كلمات التشغيل إلى الأمر.")), 10.0, c_dim()));
+                    ui.add_space(8.0);
+
+                    // ---------- installed LoRAs ----------
+                    egui::ScrollArea::vertical()
+                        .id_salt("lora_list")
+                        .max_height(list_max_h)
+                        .auto_shrink([false, true])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            if list.is_empty() {
+                                ui.label(mono(T(tr("No LoRAs yet — paste a direct .safetensors link below to download one.", "لا توجد LoRA بعد — الصق رابط .safetensors مباشرًا بالأسفل لتنزيل واحدة.")), 11.0, c_muted()));
+                            }
+                            let mut pending: Option<Action> = None;
+                            for l in &list {
+                                let compat = lora_compatible(l, app.model);
+                                let effective = l.enabled && compat;
+                                ui.horizontal(|ui| {
+                                    let mut on = l.enabled;
+                                    if ui.add_enabled(compat, egui::Checkbox::without_text(&mut on)).changed() {
+                                        pending = Some(Action::LoraSetEnabled(l.file.clone(), on));
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new(format!("{}  ·  {}", l.name, l.base)).size(12.0).color(if effective { c_text() } else { c_muted() }));
+                                        let trig = if l.triggers.is_empty() { "—".to_string() } else { l.triggers.join(", ") };
+                                        let state = if !compat {
+                                            tr("not for this model", "ليس لهذا النموذج")
+                                        } else if l.enabled {
+                                            tr("injected", "مُحقَن")
+                                        } else {
+                                            tr("off", "متوقف")
+                                        };
+                                        let sub = format!("{}: {}  ·  {}", tr("triggers", "التشغيل"), trig, state);
+                                        ui.label(RichText::new(truncate_chars(&sub, 56)).size(10.0).color(c_dim()));
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button(T(tr("delete", "حذف"))).clicked() {
+                                            pending = Some(Action::LoraRemove(l.file.clone()));
+                                        }
+                                        let mut st = l.strength;
+                                        if ui.add(egui::DragValue::new(&mut st).speed(0.01).range(0.0..=1.5).prefix("w ")).changed() {
+                                            pending = Some(Action::LoraSetStrength(l.file.clone(), st));
+                                        }
+                                    });
+                                });
+                                ui.add_space(2.0);
+                            }
+                            if let Some(a) = pending {
+                                actions.push(a);
+                            }
+                        });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(2.0);
+
+                    // ---------- download a LoRA ----------
+                    ui.label(mono(T(tr("DOWNLOAD A LORA  (.safetensors link)", "تنزيل LoRA  (رابط .safetensors)")), 10.0, c_dim()));
+                    ui.add_space(2.0);
+                    ui.add_enabled_ui(!dl.active, |ui| {
+                        let w = ui.available_width();
+                        ui.add_sized([w, 26.0], egui::TextEdit::singleline(&mut app.lora_url).hint_text("https://huggingface.co/…/lora.safetensors"));
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            let field_w = (w - 116.0 - 12.0).max(120.0);
+                            ui.add_sized([field_w * 0.68, 24.0], egui::TextEdit::singleline(&mut app.lora_triggers).hint_text(T(tr("trigger words (optional, comma separated)", "كلمات التشغيل (اختياري، بفواصل)"))));
+                            ui.add_sized([(field_w * 0.32).max(42.0), 24.0], egui::TextEdit::singleline(&mut app.lora_strength).hint_text("0.85"));
+                            if ui.add_enabled(!app.lora_url.trim().is_empty(), egui::Button::new(T(tr("Download & inject", "تنزيل وحقن")))).clicked() {
+                                let strength = app.lora_strength.trim().parse::<f32>().unwrap_or(0.85);
+                                actions.push(Action::LoraDownload { url: app.lora_url.clone(), triggers: app.lora_triggers.clone(), strength });
+                            }
+                        });
+                    });
+                    if dl.active {
+                        let frac = if dl.total > 0 { (dl.done as f32 / dl.total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                        let txt = if dl.total > 0 {
+                            format!("{}  {:.0}%  ·  {:.0}/{:.0} MB", truncate_chars(&dl.file, 26), frac * 100.0, dl.done as f64 / 1_048_576.0, dl.total as f64 / 1_048_576.0)
+                        } else {
+                            format!("{}  ·  {:.1} MB", truncate_chars(&dl.file, 26), dl.done as f64 / 1_048_576.0)
+                        };
+                        ui.add(egui::ProgressBar::new(frac).text(txt).desired_width(ui.available_width()));
+                        if !dl.msg.is_empty() {
+                            ui.label(mono(T(&dl.msg), 10.0, c_muted()));
+                        }
+                    } else if let Some(err) = &dl.err {
+                        ui.label(RichText::new(T(err)).size(10.5).color(c_red()));
+                    } else if !dl.msg.is_empty() {
+                        ui.label(RichText::new(T(&dl.msg)).size(10.5).color(c_green()));
+                    }
+                    ui.add_space(2.0);
+                    ui.label(mono(T(tr("Hugging Face /blob/ links are converted automatically. The LoRA is enabled & injected as soon as it lands.", "روابط /blob/ من Hugging Face تُحوَّل تلقائيًا. تُفعَّل الـ LoRA وتُحقن فور اكتمال التنزيل.")), 9.5, c_dim()));
+                });
+        });
+
+    // click outside closes (like the other prompt-bar popovers)
+    let popup_rect = area.response.rect;
+    let pressed = ctx.input(|i| i.pointer.any_pressed());
+    let ptr = ctx.input(|i| i.pointer.interact_pos());
+    if pressed && ptr.map(|pp| !popup_rect.contains(pp) && !anchor.contains(pp)).unwrap_or(false) {
+        app.lora_open = false;
+    }
+}
 
 // ------------------------------------------------------------------ backend (HTTP to ComfyUI)
 fn agent(timeout: Duration) -> ureq::Agent {
@@ -8444,6 +9282,7 @@ fn comfy_manager(tx: Sender<UiEvent>) {
             }
             child = None;
             COMFY_PID.store(0, Ordering::SeqCst);
+            vram_clear();
             if last_up != Some(false) {
                 let _ = tx.send(UiEvent::ComfyStatus { up: false, starting: false });
                 last_up = Some(false);
@@ -8453,6 +9292,10 @@ fn comfy_manager(tx: Sender<UiEvent>) {
         }
         let up = comfy_up(true);
         COMFY_UP_NOW.store(up, Ordering::SeqCst);
+        if up {
+            // keep the "loaded in VRAM" note honest about models ComfyUI already holds
+            vram_probe_comfy_log();
+        }
         if up {
             if last_up != Some(true) {
                 let _ = tx.send(UiEvent::ComfyStatus { up: true, starting: false });
@@ -8464,6 +9307,7 @@ fn comfy_manager(tx: Sender<UiEvent>) {
                 if let Ok(Some(_)) = c.try_wait() {
                     child = None;
                     spawned_at = None;
+                    vram_comfy_down(); // ComfyUI exited: its cached model is gone from VRAM
                 }
             }
             // watchdog: a boot that never answers in 150s is a zombie (stuck CUDA init) -> kill & retry
@@ -8474,6 +9318,7 @@ fn comfy_manager(tx: Sender<UiEvent>) {
                     child = None;
                     spawned_at = None;
                     retry_after = Some(Instant::now() + Duration::from_secs(3));
+                    vram_comfy_down();
                 }
             }
             let alive = child.is_some();
@@ -8572,7 +9417,7 @@ fn discovery_responder() {
     loop {
         if let Ok((n, addr)) = sock.recv_from(&mut buf) {
             if buf[..n].starts_with(b"OPENSTUDIO_DISCOVER") {
-                let reply = json!({"service": "openstudio", "name": "OpenStudio PC", "port": MOBILE_PORT, "busy": ACTIVE_GEN.load(Ordering::SeqCst), "version": APP_VERSION}).to_string();
+                let reply = json!({"service": "openstudio", "name": "OpenStudio PC", "port": mobile_port(), "busy": ACTIVE_GEN.load(Ordering::SeqCst), "version": APP_VERSION}).to_string();
                 let _ = sock.send_to(reply.as_bytes(), addr);
             }
         }
@@ -8582,7 +9427,7 @@ fn discovery_responder() {
 fn mobile_server() {
     let mut bound = None;
     for _ in 0..20 {
-        if let Ok(l) = TcpListener::bind(("0.0.0.0", MOBILE_PORT)) {
+        if let Ok(l) = TcpListener::bind(("0.0.0.0", mobile_port())) {
             bound = Some(l);
             break;
         }
@@ -8682,6 +9527,15 @@ fn handle_http(stream: TcpStream) {
     match (method.as_str(), path.as_str()) {
         ("GET", "/api/ping") => {
             let sizes: Vec<&str> = SIZES.iter().map(|(l, _)| *l).collect();
+            let vr = vram_snapshot();
+            let shown = vr.active.or(vr.resident);
+            let by = if vr.active.is_some() { vr.active_origin } else { vr.origin };
+            let loaded_by = match by {
+                VRAM_BY_PC => "pc",
+                VRAM_BY_PHONE => "phone",
+                VRAM_BY_COMFY => "comfy",
+                _ => "",
+            };
             http_json(stream, 200, json!({
                 "ok": true, "service": "openstudio", "version": APP_VERSION, "name": "OpenStudio PC",
                 "busy": ACTIVE_GEN.load(Ordering::SeqCst),
@@ -8691,6 +9545,11 @@ fn handle_http(stream: TcpStream) {
                 "models": installed_model_keys(),
                 "runtime": runtime_present(),
                 "sizes": sizes,
+                // live VRAM owner (PC or phone) so remote clients can show / respect the loaded model
+                "loaded_model": shown.map(|m| m.key()).unwrap_or(""),
+                "loaded_by": if shown.is_some() { loaded_by } else { "" },
+                "loaded_in_vram": shown.is_some() && vr.resident == shown,
+                "working": vr.active.is_some(),
             }));
         }
         ("POST", "/api/generate") => {
@@ -8716,7 +9575,16 @@ fn handle_http(stream: TcpStream) {
             let size_label = body_json.get("size").and_then(|x| x.as_str()).unwrap_or("1:1");
             let (width, height) = SIZES.iter().find(|(l, _)| *l == size_label).map(|(_, s)| *s).unwrap_or((1024, 1024));
             if ACTIVE_GEN.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-                http_json(stream, 409, json!({"ok": false, "busy": true, "error": "PC is busy generating another image"}));
+                let busy_err = match vram_active() {
+                    Some((m, by)) if m != model => format!(
+                        "{} is still generating on the {} — wait for it to finish before loading another model",
+                        m.short(),
+                        if by == VRAM_BY_PHONE { "phone" } else { "PC" }
+                    ),
+                    Some((m, by)) => format!("{} is already generating on the {} — wait for it to finish", m.short(), if by == VRAM_BY_PHONE { "phone" } else { "PC" }),
+                    None => "PC is busy generating another image".to_string(),
+                };
+                http_json(stream, 409, json!({"ok": false, "busy": true, "error": busy_err}));
                 return;
             }
             if model != ModelKind::SanaSprint && !comfy_up(true) {
@@ -8739,8 +9607,24 @@ fn handle_http(stream: TcpStream) {
                 }
             }
             let mut p = GenParams::new(prompt, model, width, height, new_seed());
+            p.origin = VRAM_BY_PHONE; // shown as "from phone" in the Model & System dropdown
             p.negative = body_json.get("negative").and_then(|x| x.as_str()).unwrap_or("").trim().chars().take(500).collect();
-            p.quality = body_json.get("quality").and_then(|x| x.as_bool()).unwrap_or_else(|| load_ai_settings().quality);
+            // speed preset: "fast" / "normal" / "high". Older clients that only send `quality: true`
+            // map to High; the default is Normal (single take, no helper models → fast).
+            let mode = match body_json.get("mode").and_then(|x| x.as_str()).map(|s| s.to_lowercase()) {
+                Some(m) if m == "fast" => GEN_FAST,
+                Some(m) if m == "high" || m == "quality" => GEN_HIGH,
+                Some(m) if m == "normal" => GEN_NORMAL,
+                _ => {
+                    if body_json.get("quality").and_then(|x| x.as_bool()).unwrap_or(false) {
+                        GEN_HIGH
+                    } else {
+                        GEN_NORMAL
+                    }
+                }
+            };
+            p.mode = mode;
+            p.quality = mode == GEN_HIGH && body_json.get("quality").and_then(|x| x.as_bool()).unwrap_or(true);
             p.denoise = body_json.get("strength").and_then(|x| x.as_f64()).map(|s| (s as f32).clamp(0.15, 1.0)).unwrap_or(0.55);
             // follow-up context: "base" = previous job id (or library image path), "mask" = inpaint mask inside the library
             let base_arg = body_json.get("base").and_then(|x| x.as_str()).unwrap_or("");
@@ -8939,7 +9823,7 @@ fn build_graph(p: &GenParams, prefix: &str) -> serde_json::Value {
         }
         ModelKind::Illustrious | ModelKind::NoobAI => {
             let (ckpt, base_neg, prefix_tags) = if matches!(p.model, ModelKind::Illustrious) {
-                ("waiIllustriousSDXL_v170.safetensors", ILLUS_NEG, "masterpiece, best quality, amazing quality, very aesthetic, absurdres, ")
+                ("waiIllustriousSDXL_v170.safetensors", ILLUS_NEG, "masterpiece, best quality, amazing quality, very aesthetic, absurdres, ultra-detailed, ")
             } else {
                 ("NoobAI-XL-v1.1.safetensors", NOOB_NEG, NOOB_PREFIX)
             };
@@ -8955,8 +9839,11 @@ fn build_graph(p: &GenParams, prefix: &str) -> serde_json::Value {
             let lat = sdxl_latent(&mut g, p, ("1", 2));
             let den = if lat == "31" { p.denoise.clamp(0.15, 1.0) } else { 1.0 };
             let is_noob = matches!(p.model, ModelKind::NoobAI);
-            g.insert("6".into(), json!({"class_type": "KSampler", "inputs": {"model": [m_src.0, m_src.1], "seed": p.seed, "steps": if is_noob { 30 } else { 28 }, "cfg": if is_noob { 5.0 } else { 6.0 },
-                                                        "sampler_name": if is_noob { "euler" } else { "euler_ancestral" }, "scheduler": "normal",
+            // speed / quality presets: DPM++ 2M Karras gives a clean SDXL image in fewer steps than Euler a
+            let steps = gen_steps(p.model, p.mode);
+            let cfg = if is_noob { 5.0 } else { 6.0 };
+            g.insert("6".into(), json!({"class_type": "KSampler", "inputs": {"model": [m_src.0, m_src.1], "seed": p.seed, "steps": steps, "cfg": cfg,
+                                                        "sampler_name": "dpmpp_2m", "scheduler": "karras",
                                                         "positive": ["3", 0], "negative": ["4", 0], "latent_image": [lat, 0], "denoise": den}}));
             g.insert("7".into(), json!({"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["1", 2]}}));
             g.insert("8".into(), json!({"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": prefix}}));
@@ -9017,8 +9904,11 @@ fn ensure_sana_server() -> Result<(), String> {
 fn run_generation_sana(p: &GenParams, dest_dir: &PathBuf, print: bool, progress: Option<ProgressCb>) -> Result<GenOk, String> {
     let t_all = Instant::now();
     // free ComfyUI's cached VRAM first (best effort) so SANA has the whole 8 GB
+    // (host-RAM cache is kept: switching back to a ComfyUI model stays fast)
     let free_agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(1200)).build();
-    let _ = free_agent.post(&format!("{COMFY_URL}/free")).send_json(json!({"unload_models": true, "free_memory": true}));
+    let _ = free_agent.post(&format!("{COMFY_URL}/free")).send_json(json!({"unload_models": true, "free_memory": false}));
+    // ComfyUI's checkpoint leaves VRAM; SANA's worker becomes the resident model once it is ready
+    vram_comfy_freed();
     if sana_health().is_none() {
         ensure_sana_server()?;
     }
@@ -9029,6 +9919,9 @@ fn run_generation_sana(p: &GenParams, dest_dir: &PathBuf, print: bool, progress:
     let mut last_cb = Instant::now() - Duration::from_secs(2);
     let health_agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(800)).build();
     loop {
+        if GEN_CANCEL.load(Ordering::SeqCst) {
+            return Err("stopped".into());
+        }
         if let Some(h) = health_agent.get(&format!("{SANA_URL}/health")).call().ok().and_then(|r| r.into_json::<serde_json::Value>().ok()) {
             if let Some(err) = h.get("error").and_then(|x| x.as_str()) {
                 SANA_READY.store(false, Ordering::SeqCst);
@@ -9036,6 +9929,7 @@ fn run_generation_sana(p: &GenParams, dest_dir: &PathBuf, print: bool, progress:
             }
             if h.get("ready").and_then(|x| x.as_bool()).unwrap_or(false) {
                 SANA_READY.store(true, Ordering::SeqCst);
+                vram_resident(ModelKind::SanaSprint, p.origin);
                 break;
             }
             if last_cb.elapsed().as_secs() >= 1 {
@@ -9066,6 +9960,9 @@ fn run_generation_sana(p: &GenParams, dest_dir: &PathBuf, print: bool, progress:
     }
     let poll = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
     loop {
+        if GEN_CANCEL.load(Ordering::SeqCst) {
+            return Err("stopped".into());
+        }
         thread::sleep(Duration::from_millis(160));
         let st: serde_json::Value = match poll.get(&format!("{SANA_URL}/status?id={jid}")).call().ok().and_then(|r| r.into_json::<serde_json::Value>().ok()) {
             Some(v) => v,
@@ -9184,6 +10081,8 @@ fn run_generation_core(p: &GenParams, dest_dir: &PathBuf, print: bool, progress:
     };
     let v: serde_json::Value = resp.into_json().map_err(|e| format!("bad /prompt response: {e}"))?;
     let pid = v.get("prompt_id").and_then(|x| x.as_str()).ok_or_else(|| format!("no prompt_id in response: {v}"))?.to_string();
+    // the model is now being loaded into VRAM on behalf of whichever side asked (PC or phone)
+    vram_resident(p.model, p.origin);
     if print {
         println!("queued prompt_id={pid}");
     }
@@ -9191,11 +10090,12 @@ fn run_generation_core(p: &GenParams, dest_dir: &PathBuf, print: bool, progress:
         cb("loading model", 0.0, None, (0, 0));
     }
     // per-model node ids & post-processing cost estimates (seconds)
+    // (the sampler step count follows the speed preset chosen in the prompt bar)
     let (ks_node, dec_node, save_node, steps, post_secs) = match p.model {
-        ModelKind::ZImage => ("8", "9", "10", 8u32, 4.5_f32),
-        ModelKind::Illustrious => ("6", "7", "8", 28u32, 5.5_f32),
-        ModelKind::SanaSprint => ("8", "9", "10", 2u32, 1.0_f32),
-        ModelKind::NoobAI => ("6", "7", "8", 30u32, 5.5_f32),
+        ModelKind::ZImage => ("8", "9", "10", gen_steps(p.model, p.mode), 4.5_f32),
+        ModelKind::Illustrious => ("6", "7", "8", gen_steps(p.model, p.mode), 5.5_f32),
+        ModelKind::SanaSprint => ("8", "9", "10", gen_steps(p.model, p.mode), 1.0_f32),
+        ModelKind::NoobAI => ("6", "7", "8", gen_steps(p.model, p.mode), 5.5_f32),
     };
     let mut sample_start: Option<Instant> = None;
     let mut last_stage: &'static str = "";
@@ -9203,6 +10103,10 @@ fn run_generation_core(p: &GenParams, dest_dir: &PathBuf, print: bool, progress:
     let hist_a = agent(Duration::from_secs(20));
     let mut last_hist_poll = Instant::now() - Duration::from_secs(5);
     loop {
+        // Stop button (desktop card, prompt bar, or phone card): bail out of the wait loop
+        if GEN_CANCEL.load(Ordering::SeqCst) {
+            return Err("stopped".into());
+        }
         // ---- drain websocket progress messages ----
         if let Some(s) = ws.as_mut() {
             let mut dead = false;
@@ -9413,6 +10317,7 @@ fn selftest(args: &[String]) {
     let mut model = ModelKind::ZImage;
     let mut prompt_parts: Vec<String> = Vec::new();
     let mut quality_off = false;
+    let mut mode = GEN_NORMAL;
     let mut base: Option<String> = None;
     let mut strength: Option<f32> = None;
     let mut negative = String::new();
@@ -9424,6 +10329,14 @@ fn selftest(args: &[String]) {
             "sana" | "sana-sprint" => model = ModelKind::SanaSprint,
             "noobai" | "noobai-xl" | "noobai-xl-v11" => model = ModelKind::NoobAI,
             "--quality-off" => quality_off = true,
+            "--mode" => {
+                let m = it.next().cloned().unwrap_or_default().to_lowercase();
+                mode = match m.as_str() {
+                    "fast" => GEN_FAST,
+                    "high" | "quality" => GEN_HIGH,
+                    _ => GEN_NORMAL,
+                };
+            }
             "--base" => base = it.next().cloned(),
             "--strength" => strength = it.next().and_then(|s| s.parse::<f32>().ok()),
             "--negative" => negative = it.next().cloned().unwrap_or_default(),
@@ -9432,7 +10345,8 @@ fn selftest(args: &[String]) {
     }
     let prompt = if prompt_parts.is_empty() { "a calm blue lake at dawn, soft mist".to_string() } else { prompt_parts.join(" ") };
     let mut p = GenParams::new(prompt, model, 1024, 1024, new_seed());
-    p.quality = !quality_off && load_ai_settings().quality;
+    p.mode = mode;
+    p.quality = mode == GEN_HIGH && !quality_off;
     p.base_image = base;
     if let Some(s) = strength {
         p.denoise = s.clamp(0.15, 1.0);

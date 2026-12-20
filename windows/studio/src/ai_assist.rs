@@ -258,6 +258,8 @@ fn comfy_free() {
     if COMFY_UP_NOW.load(Ordering::SeqCst) || comfy_up(true) {
         let a = ureq::AgentBuilder::new().timeout(Duration::from_millis(2500)).build();
         let _ = a.post(&format!("{COMFY_URL}/free")).send_json(json!({"unload_models": true, "free_memory": true}));
+        // ComfyUI's cached checkpoint is released by /free: VRAM is no longer holding it
+        vram_comfy_freed();
         thread::sleep(Duration::from_millis(350));
     }
 }
@@ -471,6 +473,23 @@ fn lora_compatible(l: &LoraInfo, m: ModelKind) -> bool {
         _ => false,
     }
 }
+/// Add (or refresh) a .safetensors file that already lives in models/loras in the registry.
+fn register_lora_path(dest: &std::path::Path, base: &str, triggers: &str, strength: f32, source: &str) -> Result<LoraInfo, String> {
+    let file = dest.file_name().and_then(|x| x.to_str()).ok_or("bad file name")?.to_string();
+    let mut list = load_loras();
+    let name = dest.file_stem().and_then(|x| x.to_str()).unwrap_or(&file).to_string();
+    let trig: Vec<String> = triggers.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+    let b = if base.trim().is_empty() { lora_base_from_name(&file) } else { base.trim().to_string() };
+    let st = if strength <= 0.0 || strength > 2.0 { 0.85 } else { strength };
+    let info = LoraInfo { file: file.clone(), name, triggers: if trig.is_empty() { lora_triggers_from_name(&file) } else { trig }, base: b, category: String::new(), strength: st, clip_strength: st, enabled: true, note: String::new(), source: source.to_string(), size: std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0) };
+    if let Some(pos) = list.iter().position(|l| l.file.eq_ignore_ascii_case(&file)) {
+        list[pos] = info.clone();
+    } else {
+        list.push(info.clone());
+    }
+    save_loras(&list);
+    Ok(info)
+}
 /// Import a .safetensors file (copied into models/loras) and register it.
 fn import_lora_file(src: &std::path::Path, base: &str, triggers: &str, strength: f32) -> Result<LoraInfo, String> {
     let file = src.file_name().and_then(|x| x.to_str()).ok_or("bad file name")?.to_string();
@@ -483,19 +502,202 @@ fn import_lora_file(src: &std::path::Path, base: &str, triggers: &str, strength:
     if !same {
         std::fs::copy(src, &dest).map_err(|e| format!("copy lora: {e}"))?;
     }
-    let mut list = load_loras();
-    let name = src.file_stem().and_then(|x| x.to_str()).unwrap_or(&file).to_string();
-    let trig: Vec<String> = triggers.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
-    let b = if base.trim().is_empty() { lora_base_from_name(&file) } else { base.trim().to_string() };
-    let st = if strength <= 0.0 || strength > 2.0 { 0.85 } else { strength };
-    let info = LoraInfo { file: file.clone(), name, triggers: if trig.is_empty() { lora_triggers_from_name(&file) } else { trig }, base: b, category: String::new(), strength: st, clip_strength: st, enabled: true, note: String::new(), source: String::new(), size: std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) };
-    if let Some(pos) = list.iter().position(|l| l.file.eq_ignore_ascii_case(&file)) {
-        list[pos] = info.clone();
-    } else {
-        list.push(info.clone());
+    register_lora_path(&dest, base, triggers, strength, "local file")
+}
+/// Enabled LoRAs compatible with the model, in registry order (the graph injects up to 3).
+fn lora_enabled_pick(loras: &[LoraInfo], model: ModelKind) -> Vec<LoraRef> {
+    loras
+        .iter()
+        .filter(|l| l.enabled && lora_compatible(l, model))
+        .take(3)
+        .map(|l| {
+            let w = if l.strength <= 0.0 { 0.85 } else { l.strength.clamp(0.2, 1.3) };
+            let cw = if l.clip_strength <= 0.0 { w } else { l.clip_strength.clamp(0.2, 1.3) };
+            LoraRef { file: l.file.clone(), model_w: w, clip_w: cw }
+        })
+        .collect()
+}
+/// Inject the trigger words of the LoRAs that are loaded for this job into the positive prompt.
+fn inject_lora_triggers(positive: &str, refs: &[LoraRef], loras: &[LoraInfo]) -> String {
+    let mut out = positive.trim().trim_end_matches(',').to_string();
+    for r in refs {
+        if let Some(l) = loras.iter().find(|l| l.file == r.file) {
+            for trig in &l.triggers {
+                let t = trig.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if !out.to_lowercase().contains(&t.to_lowercase()) {
+                    if !out.is_empty() {
+                        out.push_str(", ");
+                    }
+                    out.push_str(t);
+                }
+            }
+        }
     }
-    save_loras(&list);
-    Ok(info)
+    out
+}
+
+// ---- LoRA downloader (prompt-bar LoRA popover): direct .safetensors link → models/loras → registry ----
+#[derive(Clone, Default)]
+struct LoraDl {
+    active: bool,
+    file: String,
+    done: u64,
+    total: u64,
+    err: Option<String>,
+    msg: String,
+}
+static LORA_DL: OnceLock<Mutex<LoraDl>> = OnceLock::new();
+fn lora_dl_state() -> &'static Mutex<LoraDl> {
+    LORA_DL.get_or_init(|| Mutex::new(LoraDl::default()))
+}
+fn lora_dl_snapshot() -> LoraDl {
+    lora_dl_state().lock().map(|s| s.clone()).unwrap_or_default()
+}
+fn lora_file_from_url(url: &str) -> String {
+    let clean = url.split('?').next().unwrap_or(url).split('#').next().unwrap_or(url);
+    let raw = clean.trim_end_matches('/').rsplit('/').next().unwrap_or("lora.safetensors");
+    let mut name: String = raw
+        .replace("%20", "_")
+        .replace(' ', "_")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '(' | ')') { c } else { '_' })
+        .collect();
+    if !name.to_lowercase().ends_with(".safetensors") {
+        name.push_str(".safetensors");
+    }
+    if name.len() < 13 {
+        name = format!("lora_{name}");
+    }
+    name
+}
+/// Hugging Face `/blob/` page links become direct `/resolve/` downloads.
+fn lora_direct_url(url: &str) -> String {
+    let u = url.trim();
+    if let Some((pre, rest)) = u.split_once("huggingface.co/") {
+        if let Some((repo, tail)) = rest.split_once("/blob/") {
+            return format!("{pre}huggingface.co/{repo}/resolve/{tail}");
+        }
+    }
+    u.to_string()
+}
+fn start_lora_download(url: String, triggers: String, strength: f32, url_field: &mut String, triggers_field: &mut String) {
+    if lora_dl_state().lock().map(|s| s.active).unwrap_or(false) {
+        return;
+    }
+    let direct = lora_direct_url(&url);
+    if !(direct.starts_with("http://") || direct.starts_with("https://")) {
+        if let Ok(mut s) = lora_dl_state().lock() {
+            s.err = Some("The link must start with http:// or https://".into());
+            s.msg.clear();
+        }
+        return;
+    }
+    let file = lora_file_from_url(&direct);
+    if let Ok(mut s) = lora_dl_state().lock() {
+        *s = LoraDl { active: true, file: file.clone(), done: 0, total: 0, err: None, msg: tr("connecting…", "جارٍ الاتصال…").to_string() };
+    }
+    url_field.clear();
+    triggers_field.clear();
+    if let Some(c) = MGR_CTX.get() {
+        c.request_repaint();
+    }
+    thread::spawn(move || {
+        let res = download_lora_impl(&direct, &file, &triggers, strength, &url);
+        if let Ok(mut s) = lora_dl_state().lock() {
+            s.active = false;
+            match res {
+                Ok(info) => {
+                    s.done = s.total.max(s.done);
+                    s.err = None;
+                    s.msg = if is_ar() { format!("{} جاهز — مُفعّل وسيُحقن في الأوامر", info.name) } else { format!("{} ready — enabled & injected into prompts", info.name) };
+                }
+                Err(e) => {
+                    s.err = Some(e.chars().take(220).collect());
+                    s.msg.clear();
+                }
+            }
+        }
+        if let Some(c) = MGR_CTX.get() {
+            c.request_repaint();
+        }
+    });
+}
+fn download_lora_impl(url: &str, file: &str, triggers: &str, strength: f32, src: &str) -> Result<LoraInfo, String> {
+    use std::io::Read as _;
+    std::fs::create_dir_all(loras_pc_dir()).map_err(|e| format!("loras dir: {e}"))?;
+    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(20)).timeout_read(Duration::from_secs(120)).timeout_write(Duration::from_secs(30)).build();
+    let resp = agent.get(url).set("User-Agent", "OpenStudio/1.6").call().map_err(|e| match e {
+        ureq::Error::Status(code, _) => format!("download failed (HTTP {code}) — is the link a direct file download?"),
+        other => format!("download failed: {other}"),
+    })?;
+    let total = resp.header("Content-Length").and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+    if let Ok(mut s) = lora_dl_state().lock() {
+        s.total = total;
+    }
+    let dest = loras_pc_dir().join(file);
+    let part = loras_pc_dir().join(format!("{file}.part"));
+    let mut out = std::fs::File::create(&part).map_err(|e| format!("cannot create {}: {e}", part.display()))?;
+    let mut reader = resp.into_reader();
+    // safetensors layout: an 8-byte little-endian JSON-header length, then the header starting with '{'.
+    // (HTML error pages / wrong links fail this check before anything is written to the registry)
+    let mut head = [0u8; 9];
+    if let Err(e) = reader.read_exact(&mut head) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("download interrupted: {e}"));
+    }
+    let hlen = u64::from_le_bytes([head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7]]);
+    if head[8] != b'{' || hlen < 2 || hlen > 200_000_000 {
+        let _ = std::fs::remove_file(&part);
+        return Err("that link did not return a .safetensors file (HTML page or wrong format?)".into());
+    }
+    if let Err(e) = out.write_all(&head) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("write failed: {e}"));
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut done: u64 = head.len() as u64;
+    let mut last_ui = Instant::now() - Duration::from_secs(1);
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!("download interrupted: {e}"));
+            }
+        };
+        if let Err(e) = out.write_all(&buf[..n]) {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("write failed: {e}"));
+        }
+        done += n as u64;
+        if last_ui.elapsed().as_millis() >= 150 {
+            last_ui = Instant::now();
+            if let Ok(mut s) = lora_dl_state().lock() {
+                s.done = done;
+                s.total = total;
+            }
+            if let Some(c) = MGR_CTX.get() {
+                c.request_repaint();
+            }
+        }
+    }
+    out.flush().ok();
+    drop(out);
+    if done < 1024 {
+        let _ = std::fs::remove_file(&part);
+        return Err("downloaded file is empty or too small".into());
+    }
+    if let Ok(mut s) = lora_dl_state().lock() {
+        s.done = done;
+        s.total = if total == 0 { done } else { total };
+        s.msg = tr("registering…", "جارٍ التسجيل…").to_string();
+    }
+    std::fs::rename(&part, &dest).map_err(|e| format!("cannot save LoRA: {e}"))?;
+    register_lora_path(&dest, "", triggers, strength, src)
 }
 fn words_of(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric())
@@ -503,45 +705,6 @@ fn words_of(s: &str) -> Vec<String> {
         .map(|w| w.to_lowercase())
         .collect()
 }
-/// Deterministic LoRA pick: matches the LoRA name/triggers against the user's request + the tags.
-fn lora_auto_pick(req: &str, tags: &str, model: ModelKind, loras: &[LoraInfo]) -> Vec<LoraRef> {
-    let req_l = req.to_lowercase();
-    let tag_l = tags.to_lowercase();
-    let req_w = words_of(req);
-    let mut scored: Vec<(f32, usize)> = Vec::new();
-    for (i, l) in loras.iter().enumerate() {
-        if !l.enabled || !lora_compatible(l, model) {
-            continue;
-        }
-        let mut sc = 0.0f32;
-        let mut keys: Vec<String> = l.triggers.clone();
-        keys.extend(l.name.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 3).map(|w| w.to_lowercase()));
-        for k in &keys {
-            let kl = k.to_lowercase();
-            if kl.len() < 3 {
-                continue;
-            }
-            if req_l.contains(&kl) {
-                sc += 2.0;
-            }
-            if tag_l.contains(&kl) {
-                sc += 1.0;
-            }
-            if req_w.iter().any(|w| *w == kl) {
-                sc += 1.0;
-            }
-        }
-        if sc > 0.0 {
-            scored.push((sc, i));
-        }
-    }
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    scored.into_iter().take(3).map(|(_, i)| {
-        let l = &loras[i];
-        LoraRef { file: l.file.clone(), model_w: l.strength.clamp(0.2, 1.3), clip_w: l.clip_strength.clamp(0.2, 1.3) }
-    }).collect()
-}
-
 // ------------------------------------------------------------------ character research (Danbooru / Wikipedia / web + vision)
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -1257,6 +1420,16 @@ fn rules_edit(prev_pos: &str, msg: &str) -> (String, String, f32) {
     }
     (tags.join(", "), extra_neg.join(", "), denoise)
 }
+/// True when the request clearly asks for adult / NSFW content (English + Arabic cues).
+fn nsfw_cued(msg_lower: &str) -> bool {
+    const CUES: &[&str] = &[
+        "nsfw", "nude", "naked", "nudity", "explicit", "porn", "hentai", "sex", "sexy", "erotic", "ecchi", "lewd", "topless", "bottomless", "breasts", "boobs",
+        "tits", "nipples", "pussy", "vagina", "cock", "penis", "dick", "cum", "orgasm", "blowjob", "fellatio", "anal", "ahegao", "bondage", "lingerie", "bikini", "underwear", "panties", "thighhighs",
+    ];
+    const AR_CUES: &[&str] = &["عاري", "عارية", "عري", "جنس", "جنسي", "إباحي", "اباحي", "سكس", "نهود", "ثدي", "مؤخرة", "شهواني", "شهوة", "نيك", "مهبل", "قذف", "إغراء", "اغراء", "لانجيري", "ملابس داخلية"];
+    CUES.iter().any(|c| msg_lower.split(|ch: char| !ch.is_alphanumeric() && ch != '_').any(|w| w == *c)) || AR_CUES.iter().any(|c| msg_lower.contains(c))
+}
+
 fn rules_plan(p: &GenParams, base: Option<&serde_json::Value>, char_d: Option<&Dossier>, loras: &[LoraInfo], settings: &AiSettings) -> Plan {
     let msg = p.prompt.trim();
     let prev_pos = base.and_then(|b| b.get("pos").or_else(|| b.get("prompt"))).and_then(|x| x.as_str()).unwrap_or("");
@@ -1278,7 +1451,7 @@ fn rules_plan(p: &GenParams, base: Option<&serde_json::Value>, char_d: Option<&D
     let m = msg.to_lowercase();
     let cues = ["make ", "change ", "turn ", "add ", "remove ", "take off ", "give ", "put ", "wear ", "without ", "no ", "same ", "again", "keep ", "edit ", "replace ", "more ", "less ", "longer", "shorter", "darker", "lighter", "Ø§Ø¬Ø¹Ù„", "ØºÙŠØ±", "ØºÙŠÙ‘Ø±", "Ø£Ø¶Ù", "Ø§Ø¶Ù", "Ø§Ø­Ø°Ù", "Ø£Ø²Ù„", "Ø§Ø²Ù„", "Ø¨Ø¯ÙˆÙ†", "Ù†ÙØ³", "Ø¹Ø¯Ù„", "Ø¹Ø¯Ù‘Ù„", "Ø§Ù„Ø¨Ø³", "Ø§Ø®Ù„Ø¹", "Ø­ÙˆÙ‘Ù„", "Ø­ÙˆÙ„", "Ù…Ø±Ø© Ø«Ø§Ù†ÙŠØ©", "ÙƒØ±Ø±"];
     let looks_edit = has_base && cues.iter().any(|c| m.contains(c));
-    let (positive, negative, denoise, seed_keep) = if looks_edit {
+    let (mut positive, negative, denoise, seed_keep) = if looks_edit {
         let (pos, neg, dn) = rules_edit(prev_pos, msg);
         (pos, neg, dn, true)
     } else {
@@ -1306,20 +1479,38 @@ fn rules_plan(p: &GenParams, base: Option<&serde_json::Value>, char_d: Option<&D
             }
         }
     };
+    // Adult requests on the tag models: make the intent explicit so the checkpoint renders real
+    // NSFW content instead of drifting to a soft / censored look (the negatives suppress censoring).
+    if !natural && !looks_edit && nsfw_cued(&m) {
+        let low = positive.to_lowercase();
+        if !low.contains("nsfw") && !low.contains("explicit") {
+            let base = positive.trim().trim_end_matches(',');
+            positive = if base.is_empty() { "nsfw, explicit".to_string() } else { format!("{base}, nsfw, explicit") };
+        }
+    }
+    // LoRAs: every enabled LoRA compatible with the chosen model is injected into the prompt (max 3)
     let mut picked: Vec<LoraRef> = Vec::new();
     if settings.loras_auto {
-        picked = lora_auto_pick(&format!("{} {}", msg, positive), &positive, p.model, loras);
+        picked = lora_enabled_pick(loras, p.model);
     }
     Plan { mode: if looks_edit { "edit".into() } else { "new".into() }, positive, negative, seed_keep, denoise, loras: picked, planned_by: "rules".into(), char_tag: char_d.map(|d| d.char_tag.clone()).unwrap_or_default() }
 }
 
 fn make_plan(p: &GenParams, base: Option<&serde_json::Value>, progress: Option<ProgressCb>) -> Plan {
+    let mut pl = make_plan_base(p, base, progress);
+    // LoRA injection: trigger words of the loaded LoRAs go into the positive prompt (deduplicated)
+    let all = load_loras();
+    pl.positive = inject_lora_triggers(&pl.positive, &pl.loras, &all);
+    pl
+}
+
+fn make_plan_base(p: &GenParams, base: Option<&serde_json::Value>, progress: Option<ProgressCb>) -> Plan {
     let settings = load_ai_settings();
     let loras = load_loras();
     let msg = p.prompt.trim().to_string();
-    // ---- 1) research characters named in the request (automatic, cached) ----
+    // ---- 1) research characters named in the request (automatic, cached · High quality mode only) ----
     let mut dossiers: Vec<Dossier> = Vec::new();
-    if settings.research && !msg.is_empty() {
+    if p.mode == GEN_HIGH && settings.research && !msg.is_empty() {
         // already cached? quick scan against known dossiers
         let known = list_dossiers();
         let mw = words_of(&msg);
@@ -1376,8 +1567,8 @@ fn make_plan(p: &GenParams, base: Option<&serde_json::Value>, progress: Option<P
         }
     });
     let has_base = base.is_some();
-    // ---- 2) LLM director ----
-    if settings.director && director_present() {
+    // ---- 2) LLM director (optional helper · High quality mode only) ----
+    if p.mode == GEN_HIGH && settings.director && director_present() {
         if let Some(cb) = progress {
             cb("director: planning prompt", 0.015, None, (0, 0));
         }
@@ -1425,6 +1616,10 @@ fn make_plan(p: &GenParams, base: Option<&serde_json::Value>, progress: Option<P
                 pl.char_tag = char_d.as_ref().map(|d| d.char_tag.clone()).unwrap_or_default();
                 if outfit_override {
                     pl.positive = strip_unrequested_outfit(&pl.positive, &msg);
+                }
+                // the director may pick nothing: still inject the enabled compatible LoRAs
+                if pl.loras.is_empty() && settings.loras_auto {
+                    pl.loras = lora_enabled_pick(&loras, p.model);
                 }
                 return pl;
             }
@@ -1494,12 +1689,35 @@ fn move_across_disks(src: &str, dst: &std::path::Path) -> Result<(), String> {
 
 // ------------------------------------------------------------------ generation orchestrator
 fn run_generation(p: &GenParams, out_dir: &PathBuf, print: bool, progress: Option<ProgressCb>, est: f32) -> Result<GenOk, String> {
+    // Callers already hold the single-generation slot (ACTIVE_GEN); switching from an idle
+    // model releases the old one first (stops the SANA worker / frees ComfyUI) so the new model
+    // gets the whole GPU. A model that is still working is never replaced (vram_prepare_switch
+    // does nothing while a job is active).
+    GEN_CANCEL.store(false, Ordering::SeqCst);
+    vram_prepare_switch(p.model);
+    // Lock the model for the whole job (prompt planning → candidates → judge) and show its origin (PC / phone).
+    let token = vram_begin(p.model, p.origin);
+    let res = run_generation_inner(p, out_dir, print, progress, est);
+    vram_end(token);
+    res
+}
+
+fn run_generation_inner(p: &GenParams, out_dir: &PathBuf, print: bool, progress: Option<ProgressCb>, est: f32) -> Result<GenOk, String> {
     let _ = out_dir;
     let t_all = Instant::now();
     let base: Option<serde_json::Value> = p.base_image.as_ref().and_then(|img| sidecar_for_image(img));
     // stored pos of the base image is needed for follow-ups even when the user's sidecar predates 1.6
+    // Helpers (research / director LLM / best-of-3 + vision judge) are opt-in: they only run in
+    // the High quality mode, and only when installed & enabled in AI Studio.
     let plan = make_plan(p, base.as_ref(), progress);
-    let n_cand: usize = if p.quality { 3 } else { 1 };
+    if GEN_CANCEL.load(Ordering::SeqCst) {
+        return Err("stopped".into());
+    }
+    let st_ai = load_ai_settings();
+    let use_quality = p.mode == GEN_HIGH && p.quality && st_ai.quality && vision_present();
+    let n_cand: usize = if use_quality { 3 } else { 1 };
+    // plan.positive already carries the trigger words of the injected LoRAs
+    let plan_pos = plan.positive.clone();
     let tmp = data_dir().join("gen_tmp").join(format!("c{}", now_millis()));
     let _ = std::fs::create_dir_all(&tmp);
     let base_seed = base.as_ref().and_then(|b| b.get("seed").and_then(|x| x.as_u64())).unwrap_or(p.seed);
@@ -1507,8 +1725,12 @@ fn run_generation(p: &GenParams, out_dir: &PathBuf, print: bool, progress: Optio
     let mut cands: Vec<GenOk> = Vec::new();
     let mut last_err: Option<String> = None;
     for k in 0..n_cand {
+        if GEN_CANCEL.load(Ordering::SeqCst) {
+            last_err = Some("stopped".into());
+            break;
+        }
         let mut cp = p.clone();
-        cp.prompt = plan.positive.clone();
+        cp.prompt = plan_pos.clone();
         cp.negative = join_neg(&[default_negative(p.model), &plan.negative, &p.negative]);
         cp.seed = if k == 0 { edit_seed } else { new_seed() };
         if plan.mode != "edit" && plan.mode != "inpaint" {
@@ -1530,8 +1752,18 @@ fn run_generation(p: &GenParams, out_dir: &PathBuf, print: bool, progress: Optio
             }
         }
         match run_generation_core(&cp, &tmp, print, progress, est) {
-            Ok(ok) => cands.push(ok),
+            Ok(ok) => {
+                if GEN_CANCEL.load(Ordering::SeqCst) {
+                    last_err = Some("stopped".into());
+                    break;
+                }
+                cands.push(ok);
+            }
             Err(e) => {
+                if e == "stopped" || GEN_CANCEL.load(Ordering::SeqCst) {
+                    last_err = Some("stopped".into());
+                    break;
+                }
                 if k == 0 {
                     last_err = Some(e);
                     break;
@@ -1546,9 +1778,9 @@ fn run_generation(p: &GenParams, out_dir: &PathBuf, print: bool, progress: Optio
     // ---- judge the takes (vision) ----
     let mut chosen = 0usize;
     let mut judged = false;
-    if cands.len() > 1 {
+    if cands.len() > 1 && !GEN_CANCEL.load(Ordering::SeqCst) {
         let paths: Vec<String> = cands.iter().map(|c| c.path.clone()).collect();
-        if let Some(i) = judge_candidates(&plan.positive, &p.user_prompt, p.model, &paths) {
+        if let Some(i) = judge_candidates(&plan_pos, &p.user_prompt, p.model, &paths) {
             chosen = i;
             judged = true;
         }
@@ -1578,10 +1810,11 @@ fn run_generation(p: &GenParams, out_dir: &PathBuf, print: bool, progress: Optio
         "id": job_id,
         "prompt": p.user_prompt,
         "user": p.user_prompt,
-        "pos": plan.positive,
+        "pos": plan_pos,
         "neg": join_neg(&[default_negative(p.model), &plan.negative, &p.negative]),
         "model": p.model.short(),
         "model_key": p.model.key(),
+        "speed_mode": gen_mode_short(p.mode),
         "width": p.width,
         "height": p.height,
         "seed": cands[chosen].seed,
@@ -1826,13 +2059,15 @@ fn draw_ai_window(app: &mut StudioApp, ctx: &egui::Context) {
             ui.set_max_width(620.0);
             ui.label(RichText::new(T(tr("Internal tools for NoobAI / Illustrious only. They never chat with you, are never listed as image models and are killed right after each step. Uncensored: adult / NSFW requests are allowed.", "أدوات داخلية لـ NoobAI / Illustrious فقط. لا تتحدث معك أبدًا ولا تظهر كنماذج صور وتُغلق فور كل خطوة. غير خاضعة للرقابة: المحتوى للبالغين مسموح."))).size(11.5).color(c_muted()));
             ui.add_space(6.0);
+            ui.label(RichText::new(T(tr("All helpers are optional: Fast & Normal modes never use them — they only run when the prompt bar is set to High quality.", "كل النماذج المساعدة اختيارية: الوضعان السريع والعادي لا يستخدمانها — تعمل فقط عند اختيار جودة عالية في شريط الأمر."))).size(11.0).color(c_amber()));
+            ui.add_space(4.0);
             let mut st = load_ai_settings();
             let mut changed = false;
             ui.horizontal_wrapped(|ui| {
-                changed |= ui.checkbox(&mut st.director, T(tr("Prompt Director (tag planner)", "مدير الأوامر"))).changed();
-                changed |= ui.checkbox(&mut st.research, T(tr("Web research (characters)", "بحث الشخصيات"))).changed();
-                changed |= ui.checkbox(&mut st.quality, T(tr("Best of 3 (vision judge)", "أفضل 3"))).changed();
-                changed |= ui.checkbox(&mut st.loras_auto, T(tr("Auto-pick LoRAs", "اختيار LoRA تلقائيًا"))).changed();
+                changed |= ui.checkbox(&mut st.director, T(tr("Prompt Director — High only", "مدير الأوامر — جودة عالية فقط"))).changed();
+                changed |= ui.checkbox(&mut st.research, T(tr("Web research — High only", "بحث الشخصيات — جودة عالية فقط"))).changed();
+                changed |= ui.checkbox(&mut st.quality, T(tr("Best of 3 + vision judge — High only", "أفضل 3 + حكم الرؤية — جودة عالية فقط"))).changed();
+                changed |= ui.checkbox(&mut st.loras_auto, T(tr("Inject enabled LoRAs", "حقن الـ LoRA المفعّلة"))).changed();
             });
             if changed {
                 save_ai_settings(&st);
